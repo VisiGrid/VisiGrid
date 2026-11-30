@@ -923,7 +923,10 @@ pub struct Spreadsheet {
     pub pdf_export: Option<crate::pdf_export::PdfExportState>,
     pub export_result: Option<visigrid_io::xlsx::ExportResult>,
     pub(crate) excel_export_prompt: Option<crate::file_ops::ExcelExportPrompt>,
+    pub(crate) excel_new_password: Option<crate::views::password_dialog::NewExcelPasswordState>,
     pub pending_xlsx_export: Option<crate::xlsx_export::ExportReview>, // Order and losses awaiting review
+    /// The export awaiting review was started by Export to Excel with Password.
+    pub(crate) pending_xlsx_export_set_password: bool,
     pub export_filename: Option<String>,  // Exported filename for display
 
     // Keyboard hints state (Vimium-style jump)
@@ -1576,7 +1579,9 @@ impl Spreadsheet {
             pdf_export: None,
             export_result: None,
             excel_export_prompt: None,
+            excel_new_password: None,
             pending_xlsx_export: None,
+            pending_xlsx_export_set_password: false,
             export_filename: None,
 
             hint_state: crate::hints::HintState::default(),
@@ -2577,6 +2582,8 @@ impl Spreadsheet {
             CommandId::PrintPreview => self.show_print_preview(cx),
             CommandId::ExportTsv => self.export_tsv(cx),
             CommandId::ExportJson => self.export_json(cx),
+            CommandId::ExportXlsx => self.export_xlsx(cx),
+            CommandId::ExportXlsxWithPassword => self.export_xlsx_with_password(cx),
 
             // Appearance
             CommandId::SelectTheme => self.show_theme_picker(cx),

@@ -10,13 +10,34 @@ pub(crate) fn handle_key_down(
 ) {
     if let Some(prompt) = &mut this.excel_export_prompt {
         let choice = prompt.focused;
+        let count = crate::file_ops::EXCEL_EXPORT_CHOICES.len();
         match event.keystroke.key.as_str() {
-            "escape" => this.finish_excel_export_prompt(2, cx),
+            "escape" => this.finish_excel_export_prompt(crate::file_ops::EXCEL_EXPORT_CANCEL, cx),
             "enter" | "space" => this.finish_excel_export_prompt(choice, cx),
             "tab" | "right" | "left" => {
                 let previous = event.keystroke.key == "left" || event.keystroke.modifiers.shift;
-                prompt.focused = (choice + if previous { 2 } else { 1 }) % 3;
+                prompt.focused = (choice + if previous { count - 1 } else { 1 }) % count;
                 cx.notify();
+            }
+            _ => {}
+        }
+        cx.stop_propagation();
+        return;
+    }
+    if this.excel_new_password.is_some() {
+        let modifiers = &event.keystroke.modifiers;
+        match event.keystroke.key.as_str() {
+            "escape" => this.cancel_new_excel_password(cx),
+            "enter" => this.confirm_new_excel_password(cx),
+            "tab" => this.new_excel_password_switch_field(cx),
+            "backspace" => this.new_excel_password_backspace(cx),
+            _ if !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                if let Some(key_char) = &event.keystroke.key_char {
+                    let text: String = key_char.chars().filter(|c| !c.is_control()).collect();
+                    if !text.is_empty() {
+                        this.new_excel_password_insert(&text, cx);
+                    }
+                }
             }
             _ => {}
         }

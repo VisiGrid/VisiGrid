@@ -134,6 +134,7 @@ actions!(file, [
     ExportTsv,
     ExportJson,
     ExportXlsx,
+    ExportXlsxWithPassword,  // Export to Excel protected with a new password (#184)
     ExportPdf,
     PrintPreview,
     ExportProvenance,  // Phase 9A: Export history as Lua script

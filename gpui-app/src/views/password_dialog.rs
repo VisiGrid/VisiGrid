@@ -39,7 +39,126 @@ impl PasswordPromptState {
     }
 }
 
+/// A new password for an Excel export (#184): typed twice, held only in
+/// memory. Cancelling drops and wipes both fields.
+pub struct NewExcelPasswordState {
+    pub(crate) path: PathBuf,
+    pub(crate) review: crate::xlsx_export::ExportReview,
+    pub password: Zeroizing<String>,
+    pub confirm: Zeroizing<String>,
+    /// Typing goes to the confirmation field.
+    pub confirm_focused: bool,
+    pub show_password: bool,
+    pub error: Option<String>,
+}
+
+impl NewExcelPasswordState {
+    pub(crate) fn new(path: PathBuf, review: crate::xlsx_export::ExportReview) -> Self {
+        Self {
+            path,
+            review,
+            password: Zeroizing::new(String::new()),
+            confirm: Zeroizing::new(String::new()),
+            confirm_focused: false,
+            show_password: false,
+            error: None,
+        }
+    }
+
+    fn field_mut(&mut self) -> &mut Zeroizing<String> {
+        if self.confirm_focused { &mut self.confirm } else { &mut self.password }
+    }
+
+    /// Why the password can't be used yet, if it can't. Excel's limit is 255
+    /// UTF-16 code units, the same check `encrypt_ooxml` makes.
+    pub(crate) fn problem(&self) -> Option<&'static str> {
+        if self.password.is_empty() {
+            Some("Enter a password.")
+        } else if self.password.encode_utf16().count() > 255 {
+            Some("Use 255 characters or fewer.")
+        } else if self.password.as_str() != self.confirm.as_str() {
+            Some("The two passwords don't match.")
+        } else {
+            None
+        }
+    }
+}
+
 impl Spreadsheet {
+    pub(crate) fn show_new_excel_password(
+        &mut self,
+        path: PathBuf,
+        review: crate::xlsx_export::ExportReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.excel_new_password = Some(NewExcelPasswordState::new(path, review));
+        self.mode = Mode::ExcelNewPassword;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_new_excel_password(&mut self, cx: &mut Context<Self>) {
+        self.excel_new_password = None;
+        if self.mode == Mode::ExcelNewPassword {
+            self.mode = Mode::Navigation;
+        }
+        self.status_message = Some("Export cancelled".to_string());
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_new_excel_password(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.excel_new_password else { return };
+        if let Some(problem) = state.problem() {
+            // Put the cursor where the fix goes: a mismatch is retyped in the
+            // confirmation field, anything else in the password field.
+            let mismatch = !state.password.is_empty() && state.password.encode_utf16().count() <= 255;
+            if mismatch {
+                state.confirm = Zeroizing::new(String::new());
+            }
+            state.confirm_focused = mismatch;
+            state.error = Some(problem.to_string());
+            cx.notify();
+            return;
+        }
+        let Some(state) = self.excel_new_password.take() else { return };
+        if self.mode == Mode::ExcelNewPassword {
+            self.mode = Mode::Navigation;
+        }
+        let NewExcelPasswordState { path, review, password, .. } = state;
+        self.write_reviewed_xlsx(&path, &review, crate::file_ops::ExcelProtection::NewPassword(password), cx);
+    }
+
+    pub(crate) fn new_excel_password_insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.excel_new_password {
+            state.field_mut().push_str(text);
+            state.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn new_excel_password_backspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.excel_new_password {
+            state.field_mut().pop();
+            state.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn new_excel_password_switch_field(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.excel_new_password {
+            state.confirm_focused = !state.confirm_focused;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn new_excel_password_toggle_visibility(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.excel_new_password {
+            state.show_password = !state.show_password;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn show_password_prompt(
         &mut self,
         path: PathBuf,
@@ -317,11 +436,7 @@ pub(crate) fn render_export_prompt(
     use crate::ui::{Button, DialogFrame, DialogSize, dialog_header_simple};
     let text = app.token(TokenKey::TextPrimary);
     let border = app.token(TokenKey::PanelBorder);
-    let choices = [
-        ("keep-password", "Keep Password"),
-        ("export-plain", "Export Unprotected"),
-        ("cancel-export", "Cancel"),
-    ];
+    let choices = crate::file_ops::EXCEL_EXPORT_CHOICES;
     let footer = div().flex().justify_end().gap_2().children(
         choices.into_iter().enumerate().map(|(index, (id, label))| {
             let button = Button::new(id, label);
@@ -337,13 +452,156 @@ pub(crate) fn render_export_prompt(
         }),
     );
     let body = div().text_sm().text_color(text).child(
-        "This workbook was opened from a password-protected Excel file. Keeping the password protects the exported file with the same password.",
+        "This workbook was opened from a password-protected Excel file. Keeping the password protects the exported file with the same password. Change Password protects it with a new one.",
     );
-    modal_overlay("excel-export-password", |app, cx| app.finish_excel_export_prompt(2, cx),
+    modal_overlay("excel-export-password", |app, cx| app.finish_excel_export_prompt(crate::file_ops::EXCEL_EXPORT_CANCEL, cx),
         DialogFrame::new(body, app.token(TokenKey::PanelBg), border)
             .size(DialogSize::Lg)
             .header(dialog_header_simple("Keep the Excel password?", text))
             .footer(footer),
         cx,
     )
+}
+
+/// One masked password field in the new-password dialog.
+fn password_field(
+    app: &Spreadsheet,
+    id: &'static str,
+    label: &'static str,
+    value: &str,
+    show: bool,
+    focused: bool,
+    confirm_field: bool,
+    cx: &mut Context<Spreadsheet>,
+) -> impl IntoElement {
+    let text = app.token(TokenKey::TextPrimary);
+    let muted = app.token(TokenKey::TextMuted);
+    let accent = app.token(TokenKey::Accent);
+    let border = app.token(TokenKey::PanelBorder);
+    let display = if show { value.to_string() } else { "\u{2022}".repeat(value.chars().count()) };
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_size(px(12.0)).text_color(muted).child(label))
+        .child(
+            div()
+                .id(id)
+                .h(px(40.0))
+                .px_3()
+                .bg(app.token(TokenKey::EditorBg))
+                .border_1()
+                .rounded_sm()
+                .border_color(if focused { accent } else { border })
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(state) = &mut s.excel_new_password {
+                            state.confirm_focused = confirm_field;
+                        }
+                        window.focus(&s.focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(16.0))
+                        .text_color(text)
+                        .child(display),
+                )
+                .when(focused, |d| d.child(div().w(px(1.0)).h(px(18.0)).flex_shrink_0().bg(accent))),
+        )
+}
+
+pub(crate) fn render_new_excel_password(
+    app: &Spreadsheet,
+    cx: &mut Context<Spreadsheet>,
+) -> impl IntoElement {
+    use crate::ui::{Button, DialogFrame, DialogSize, dialog_header_simple};
+    let text = app.token(TokenKey::TextPrimary);
+    let muted = app.token(TokenKey::TextMuted);
+    let border = app.token(TokenKey::PanelBorder);
+    let error_color = app.token(TokenKey::Error);
+    let Some(state) = app.excel_new_password.as_ref() else { return div().into_any_element() };
+    let show = state.show_password;
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().text_sm().text_color(text).child(
+            "Anyone opening the exported file in Excel or VisiGrid will need this password. It can't be recovered if it's lost.",
+        ))
+        .child(password_field(app, "new-excel-password", "Password", &state.password, show, !state.confirm_focused, false, cx))
+        .child(password_field(app, "new-excel-password-confirm", "Confirm password", &state.confirm, show, state.confirm_focused, true, cx))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(if state.error.is_some() { error_color } else { muted })
+                        .child(state.error.clone().unwrap_or_else(|| "Held in memory only. Never saved to disk.".to_string())),
+                )
+                .child(
+                    div()
+                        .id("new-excel-password-visibility")
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(app.token(TokenKey::EditorBg))
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, cx| {
+                                cx.stop_propagation();
+                                s.new_excel_password_toggle_visibility(cx);
+                            }),
+                        )
+                        .child(if show { "Hide" } else { "Show" }),
+                ),
+        );
+    let footer = div()
+        .flex()
+        .justify_end()
+        .gap_2()
+        .child(Button::new("new-excel-password-cancel", "Cancel").secondary(border, text).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|s, _, _, cx| {
+                cx.stop_propagation();
+                s.cancel_new_excel_password(cx);
+            }),
+        ))
+        .child(
+            Button::new("new-excel-password-export", "Export")
+                .primary(app.token(TokenKey::Accent), app.token(TokenKey::TextInverse))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, cx| {
+                        cx.stop_propagation();
+                        s.confirm_new_excel_password(cx);
+                    }),
+                ),
+        );
+    modal_overlay(
+        "excel-new-password",
+        |app, cx| app.cancel_new_excel_password(cx),
+        DialogFrame::new(body, app.token(TokenKey::PanelBg), border)
+            .size(DialogSize::Lg)
+            .header(dialog_header_simple("Password for the Excel file", text))
+            .footer(footer),
+        cx,
+    )
+    .into_any_element()
 }
