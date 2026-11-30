@@ -182,6 +182,8 @@ pub enum CommandId {
     PrintPreview,
     ExportTsv,
     ExportJson,
+    ExportXlsx,
+    ExportXlsxWithPassword,
 
     UseCompactToolbar,
     UseRibbonToolbar,
@@ -427,6 +429,8 @@ impl CommandId {
             Self::PrintPreview => "Print",
             Self::ExportTsv => "Export as TSV",
             Self::ExportJson => "Export as JSON",
+            Self::ExportXlsx => "Export to Excel",
+            Self::ExportXlsxWithPassword => "Export to Excel with Password",
             Self::SelectTheme => "Select Theme...",
             Self::SelectFont => "Select Font...",
             Self::ToggleInspector => "Toggle Inspector",
@@ -728,6 +732,8 @@ impl CommandId {
             Self::PrintPreview => "printer print preview copies pages paper",
             Self::ExportTsv => "save tab separated",
             Self::ExportJson => "save array",
+            Self::ExportXlsx => "save xlsx workbook",
+            Self::ExportXlsxWithPassword => "save xlsx encrypt protect password lock",
             Self::SelectTheme => "appearance color scheme dark light",
             Self::SelectFont => "appearance typography",
             Self::ToggleInspector => "panel sidebar",
@@ -933,6 +939,8 @@ impl CommandId {
             Self::PrintPreview,
             Self::ExportTsv,
             Self::ExportJson,
+            Self::ExportXlsx,
+            Self::ExportXlsxWithPassword,
             Self::UseCompactToolbar,
             Self::UseRibbonToolbar,
             Self::ToggleRibbonCollapsed,
@@ -1062,6 +1070,8 @@ impl CommandId {
             | Self::ExportCsv
             | Self::ExportTsv
             | Self::ExportJson
+            | Self::ExportXlsx
+            | Self::ExportXlsxWithPassword
             | Self::HubCheckStatus
             | Self::HubPull
             | Self::HubPublish

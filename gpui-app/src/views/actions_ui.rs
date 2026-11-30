@@ -45,6 +45,9 @@ pub(crate) fn bind(
         .on_action(cx.listener(|this, _: &ExportXlsx, _, cx| {
             this.export_xlsx(cx);
         }))
+        .on_action(cx.listener(|this, _: &ExportXlsxWithPassword, _, cx| {
+            this.export_xlsx_with_password(cx);
+        }))
         .on_action(cx.listener(|this, _: &ExportProvenance, _, cx| {
             this.export_provenance(cx);
         }))

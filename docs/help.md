@@ -931,7 +931,9 @@ VisiGrid uses SQLite-based `.sheet` files. These are:
 - Crash-safe (atomic writes)
 - Self-contained (no external dependencies)
 
-After opening a password-protected Excel workbook, choose **File > Export to Excel** and press Enter on **Keep Password** to protect the exported copy with the same password. Choose **Export Unprotected** for a plain Excel copy. Saving as `.sheet` writes an unencrypted workbook and clears the remembered password for later exports.
+After opening a password-protected Excel workbook, choose **File > Export to Excel** and press Enter on **Keep Password** to protect the exported copy with the same password. Choose **Export Unprotected** for a plain Excel copy, or **Change Password...** to protect it with a new password. Saving as `.sheet` writes an unencrypted workbook and clears the remembered password for later exports.
+
+To protect any workbook, choose **File > Export to Excel with Password...** and type the password twice. The window remembers it, so later exports offer **Keep Password** with it. The password is held in memory only and can't be recovered if it's lost.
 
 VisiGrid can also import/export CSV files.
 

@@ -41,6 +41,7 @@ pub fn set_app_menus(cx: &mut App) {
                 MenuItem::action("Export as TSV...", ExportTsv),
                 MenuItem::action("Export as JSON...", ExportJson),
                 MenuItem::action("Export to Excel (.xlsx)...", ExportXlsx),
+                MenuItem::action("Export to Excel with Password...", ExportXlsxWithPassword),
                 MenuItem::action("Export PDF...", ExportPdf),
                 MenuItem::action("Print...", PrintPreview),
                 MenuItem::separator(),
