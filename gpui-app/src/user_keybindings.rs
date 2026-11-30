@@ -71,7 +71,8 @@ pub fn save_default_keybindings() {
   "// clipboard": "copy, cut, paste",
   "// file": "new, open, save, saveas, exportcsv, exportjson",
   "// format": "bold, italic, underline",
-  "// view": "palette, inspector, formulas"
+  "// view": "palette, quickopen, inspector, formulas",
+  "// All commands": "https://docs.visigrid.app/reference/keyboard-shortcuts/#commands"
 }"#;
 
         #[cfg(target_os = "windows")]
@@ -93,7 +94,8 @@ pub fn save_default_keybindings() {
   "// clipboard": "copy, cut, paste",
   "// file": "new, open, save, saveas, exportcsv, exportjson",
   "// format": "bold, italic, underline",
-  "// view": "palette, inspector, formulas"
+  "// view": "palette, quickopen, inspector, formulas",
+  "// All commands": "https://docs.visigrid.app/reference/keyboard-shortcuts/#commands"
 }"#;
 
         #[cfg(target_os = "linux")]
@@ -115,7 +117,8 @@ pub fn save_default_keybindings() {
   "// clipboard": "copy, cut, paste",
   "// file": "new, open, save, saveas, exportcsv, exportjson",
   "// format": "bold, italic, underline",
-  "// view": "palette, inspector, formulas"
+  "// view": "palette, quickopen, inspector, formulas",
+  "// All commands": "https://docs.visigrid.app/reference/keyboard-shortcuts/#commands"
 }"#;
 
         let _ = fs::write(path, template);
@@ -301,6 +304,7 @@ fn create_binding(key: &str, action: &str) -> Option<KeyBinding> {
 
         // View
         "view.palette" | "palette.toggle" => Some(KeyBinding::new(key, ToggleCommandPalette, context)),
+        "view.quickopen" | "file.quickopen" => Some(KeyBinding::new(key, QuickOpen, context)),
         "view.inspector" | "inspector.toggle" => Some(KeyBinding::new(key, ToggleInspector, context)),
         "comments.edit" => Some(KeyBinding::new(key, AddEditComment, context)),
         "comments.sidebar" => Some(KeyBinding::new(key, ToggleCommentsSidebar, context)),
@@ -347,36 +351,82 @@ fn create_binding(key: &str, action: &str) -> Option<KeyBinding> {
     }
 }
 
-/// Get all available action names (for documentation/autocomplete)
+/// Every action name `keybindings.json` accepts (the first spelling of each
+/// match arm in `create_binding`). Kept complete by
+/// `available_actions_lists_every_binding` below; the docs list is generated
+/// from it.
 pub fn available_actions() -> Vec<&'static str> {
     vec![
-        "view.compacttoolbar", "view.ribbontoolbar", "view.collapseribbon", "view.toolbar",
         // Navigation
         "navigation.up", "navigation.down", "navigation.left", "navigation.right",
-        "navigation.jumpup", "navigation.jumpdown", "navigation.jumpleft", "navigation.jumpright",
-        "navigation.start", "navigation.end", "navigation.pageup", "navigation.pagedown",
-        "navigation.goto", "navigation.find", "navigation.findnext", "navigation.findprev",
-        "navigation.references", "navigation.precedents",
+        "navigation.jumpup", "navigation.jumpdown", "navigation.jumpleft",
+        "navigation.jumpright", "navigation.start", "navigation.end", "navigation.pageup",
+        "navigation.pagedown", "navigation.goto", "navigation.find", "navigation.findnext",
+        "navigation.findprev", "navigation.references", "navigation.precedents",
         // Editing
-        "edit.start", "edit.confirm", "edit.confirminplace", "edit.cancel",
-        "edit.delete", "edit.filldown", "edit.fillright", "edit.autosum",
-        "edit.rename", "edit.createnamedrange", "edit.trim",
+        "edit.start", "edit.confirm", "edit.confirminplace", "edit.cancel", "edit.tabnext",
+        "edit.tabprev", "edit.delete", "edit.deletechar", "edit.backspace", "edit.filldown",
+        "edit.fillright", "edit.insertrows", "edit.insertwithcount", "edit.deleterows",
+        "edit.autosum", "edit.cyclereference", "edit.rename", "edit.createnamedrange",
+        "edit.trim",
+        // Text transforms
+        "transform.uppercase", "transform.lowercase", "transform.titlecase",
+        "transform.sentencecase",
         // Selection
-        "selection.all", "selection.blanks", "selection.row", "selection.column",
-        "selection.rowdifferences", "selection.columndifferences",
-        "selection.extendup", "selection.extenddown", "selection.extendleft", "selection.extendright",
+        "selection.all", "selection.blanks", "selection.rowdifferences",
+        "selection.columndifferences", "selection.row", "selection.column",
+        "selection.extendup", "selection.extenddown", "selection.extendleft",
+        "selection.extendright", "selection.extendjumpup", "selection.extendjumpdown",
+        "selection.extendjumpleft", "selection.extendjumpright",
         // Clipboard
         "clipboard.copy", "clipboard.cut", "clipboard.paste", "clipboard.pastevalues",
+        "clipboard.pastevaluesorformat",
         // File
-        "file.new", "file.open", "file.save", "file.saveas",
-        "file.exportcsv", "file.exporttsv", "file.exportjson",
+        "file.new", "file.open", "file.save", "file.saveas", "file.exportcsv", "file.exporttsv",
+        "file.exportjson", "file.close", "file.quit",
         // View
-        "view.palette", "view.inspector", "view.format", "view.zen", "view.formulas",
+        "view.palette", "view.quickopen", "view.inspector", "view.format", "view.problems",
+        "view.zen", "view.formulas", "view.zeros", "view.preferences", "view.about", "view.font",
+        "view.compacttoolbar", "view.ribbontoolbar", "view.collapseribbon", "view.toolbar",
+        // Comments
+        "comments.edit", "comments.sidebar",
         // Format
-        "format.bold", "format.italic", "format.underline",
+        "format.bold", "format.italic", "format.underline", "format.alignleft",
+        "format.aligncenter", "format.alignright", "format.currency", "format.percent",
         // History
         "history.undo", "history.redo",
         // Sheets
-        "sheet.next", "sheet.prev", "sheet.add",
+        "sheet.next", "sheet.prev", "sheet.add", "sheet.move_left", "sheet.move_right",
+        // Menu accelerators
+        "menu.file", "menu.edit", "menu.view", "menu.insert", "menu.format", "menu.data",
+        "menu.help",
     ]
+}
+
+#[cfg(test)]
+mod available_actions_tests {
+    use super::*;
+
+    /// #201: `available_actions` is the documented list of commands for
+    /// keybindings.json. Every name in it must bind, and every command the
+    /// parser accepts must be in it, so the list cannot drift again.
+    #[test]
+    fn available_actions_lists_every_binding() {
+        let listed = available_actions();
+        for name in &listed {
+            assert!(create_binding("ctrl-alt-shift-f12", name).is_some(), "{name} is listed but does not bind");
+        }
+        let source = include_str!("user_keybindings.rs");
+        let parser = &source[source.find("fn create_binding").unwrap()..source.find("pub fn available_actions").unwrap()];
+        for line in parser.lines().filter(|l| l.contains("=> Some(KeyBinding::new")) {
+            let first = line.split('"').nth(1).unwrap();
+            assert!(listed.contains(&first), "{first} binds but is missing from available_actions");
+        }
+    }
+
+    #[test]
+    fn quick_open_is_remappable() {
+        assert!(create_binding("ctrl-alt-o", "view.quickopen").is_some());
+        assert!(create_binding("ctrl-alt-o", "file.quickopen").is_some());
+    }
 }
