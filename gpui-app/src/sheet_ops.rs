@@ -17,7 +17,17 @@ use crate::history::{CellChange, CellFormatPatch, FormatActionKind, MutationSour
 use crate::mode::Mode;
 use crate::session::SessionManager;
 use crate::window_registry::{WindowInfo, WindowRegistry};
+use crate::workbook_view::PrimarySelectionSnapshot;
 
+/// Where the user left a sheet: selection and scroll position. Kept per
+/// sheet so switching back returns to the same place (#203), as Excel does.
+#[derive(Clone, Debug)]
+pub(crate) struct SheetViewMemory {
+    selection: PrimarySelectionSnapshot,
+    additional_selections: Vec<((usize, usize), Option<(usize, usize)>)>,
+    scroll_row: usize,
+    scroll_col: usize,
+}
 #[derive(Clone, Debug)]
 pub(crate) struct SheetRenameDraft {
     revision: u64,
@@ -556,6 +566,10 @@ impl Spreadsheet {
             self.terminal.ensure_cwd();
         }
 
+        // Sheet ids restart in every file, so positions remembered for the
+        // previous document must not be applied to this one.
+        self.sheet_view_memory.clear();
+
         // CRITICAL: Set save point AFTER load completes
         // This ensures the document starts "clean" (not dirty)
         self.history.mark_saved();
@@ -648,8 +662,9 @@ impl Spreadsheet {
             return;
         }
         let next = current + 1;
+        self.remember_sheet_view();
         if self.activate_sheet(next, cx) {
-            self.clear_selection_state();
+            self.restore_sheet_view();
             cx.notify();
         }
     }
@@ -665,8 +680,9 @@ impl Spreadsheet {
             return;
         }
         let previous = current - 1;
+        self.remember_sheet_view();
         if self.activate_sheet(previous, cx) {
-            self.clear_selection_state();
+            self.restore_sheet_view();
             cx.notify();
         }
     }
@@ -714,8 +730,9 @@ impl Spreadsheet {
         // Commit any pending edit before switching sheets
         self.commit_pending_edit(cx);
         if self.mode.is_editing() { return; }
+        self.remember_sheet_view();
         if self.activate_sheet(index, cx) {
-            self.clear_selection_state();
+            self.restore_sheet_view();
             // Clear history highlight unless it's for the new sheet
             if let Some((sheet_idx, _, _, _, _)) = self.history_highlight_range {
                 if sheet_idx != index {
@@ -770,6 +787,34 @@ impl Spreadsheet {
     }
 
     /// Clear selection state when switching sheets
+    /// Record where the user is on the active sheet before leaving it.
+    pub(crate) fn remember_sheet_view(&mut self) {
+        let view = &self.view_state;
+        let memory = SheetViewMemory {
+            selection: view.primary_selection_snapshot(),
+            additional_selections: view.additional_selections.clone(),
+            scroll_row: view.scroll_row,
+            scroll_col: view.scroll_col,
+        };
+        self.sheet_view_memory.insert(self.cached_sheet_id(), memory);
+    }
+
+    /// After switching sheets: return to where the user left this sheet, or
+    /// to A1 on a first visit. Edit state is reset either way. Freeze panes
+    /// and Limited Grid bounds are applied on top (`update_cached_sheet_id`
+    /// and `sync_limited_grid` clamp scroll and selection).
+    pub(crate) fn restore_sheet_view(&mut self) {
+        self.clear_selection_state();
+        let Some(memory) = self.sheet_view_memory.get(&self.cached_sheet_id()).cloned() else {
+            return;
+        };
+        let view = &mut self.view_state;
+        view.restore_primary_selection(memory.selection);
+        view.additional_selections = memory.additional_selections;
+        view.scroll_row = memory.scroll_row.max(view.frozen_rows);
+        view.scroll_col = memory.scroll_col.max(view.frozen_cols);
+    }
+
     pub(crate) fn clear_selection_state(&mut self) {
         self.view_state.set_single_cell((0, 0));
         self.view_state.scroll_row = self.view_state.frozen_rows;

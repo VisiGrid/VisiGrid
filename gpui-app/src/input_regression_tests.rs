@@ -1376,3 +1376,39 @@ fn stale_anchor_after_cycling_session_save_and_restore(cx: &mut TestAppContext) 
     })
     .unwrap();
 }
+
+/// #203: switching away from a sheet and back returns to the same selection
+/// and scroll position; a sheet visited for the first time starts at A1.
+#[gpui::test]
+fn switching_sheets_keeps_each_sheets_scroll_and_selection(cx: &mut TestAppContext) {
+    let view = setup(cx);
+    view.update(cx, |app, _, cx| {
+        app.wb_mut(cx, |wb| {
+            wb.add_sheet();
+        });
+        app.view_state.set_range((50, 3), (52, 4));
+        app.view_state.scroll_row = 40;
+        app.view_state.scroll_col = 2;
+
+        // First visit to the second sheet: A1, top-left
+        app.goto_sheet(1, cx);
+        assert_eq!(app.view_state.active_cell(), (0, 0));
+        assert_eq!((app.view_state.scroll_row, app.view_state.scroll_col), (0, 0));
+        app.view_state.set_single_cell((7, 5));
+        app.view_state.scroll_row = 3;
+
+        // Back to the first sheet: where it was left
+        app.goto_sheet(0, cx);
+        assert_eq!(app.selection_range(), ((50, 3), (52, 4)));
+        assert_eq!((app.view_state.scroll_row, app.view_state.scroll_col), (40, 2));
+
+        // Ctrl+PgDn / Ctrl+PgUp paths remember too
+        app.next_sheet(cx);
+        assert_eq!(app.view_state.active_cell(), (7, 5));
+        assert_eq!(app.view_state.scroll_row, 3);
+        app.prev_sheet(cx);
+        assert_eq!(app.view_state.active_cell(), (50, 3));
+        assert_eq!(app.view_state.scroll_row, 40);
+    })
+    .unwrap();
+}
