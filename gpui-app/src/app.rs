@@ -575,6 +575,11 @@ pub struct Spreadsheet {
     /// Updated whenever the active sheet changes.
     cached_sheet_id: SheetId,
 
+    /// Where each sheet was left (selection and scroll), restored when the
+    /// user switches back to it. Keyed by SheetId so it survives reordering.
+    /// Not saved with the file; cleared when another document loads.
+    pub(crate) sheet_view_memory: HashMap<SheetId, crate::sheet_ops::SheetViewMemory>,
+
     // Resize drag state
     pub resizing_col: Option<usize>,       // Column being resized (by right edge)
     pub resize_col_originals: Vec<(usize, Option<f32>)>, // Columns captured at drag start
@@ -1384,6 +1389,7 @@ impl Spreadsheet {
             hidden_rows: HashMap::new(),
             hidden_cols: HashMap::new(),
             cached_sheet_id: initial_sheet_id,
+            sheet_view_memory: HashMap::new(),
             resizing_col: None,
             resize_col_originals: Vec::new(),
             resizing_row: None,
