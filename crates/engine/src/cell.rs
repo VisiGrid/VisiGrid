@@ -1081,6 +1081,71 @@ pub fn parse_date(input: &str) -> Option<f64> {
     None
 }
 
+/// Recognize a date a person typed or pasted into a cell, the way Excel does
+/// on entry: `2026-12-02` (ISO), `12/2/2026` or `12/2/26` (US month first).
+/// Returns the serial and the style the date was written in.
+///
+/// Strict on purpose: the year is required (so `1/2` and `1-2` stay text, as
+/// do part numbers), the date must exist (`2/31/2026` stays text) and nothing
+/// may surround it. Two-digit years follow Excel: 00–29 are 2000–2029, 30–99
+/// are 1930–1999.
+pub fn parse_date_entry(input: &str) -> Option<(f64, DateStyle)> {
+    fn digits(s: &str, min: usize, max: usize) -> Option<u32> {
+        if s.len() < min || s.len() > max || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    fn valid(y: i32, m: u32, d: u32) -> Option<f64> {
+        if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) || d == 0 || (y == 1900 && m == 2 && d == 29) {
+            return None;
+        }
+        let serial = date_to_serial(y, m, d);
+        (serial_to_date(serial) == (y, m, d)).then_some(serial)
+    }
+
+    let s = input.trim();
+    let iso: Vec<&str> = s.split('-').collect();
+    if iso.len() == 3 {
+        let y = digits(iso[0], 4, 4)? as i32;
+        let m = digits(iso[1], 1, 2)?;
+        let d = digits(iso[2], 1, 2)?;
+        return valid(y, m, d).map(|n| (n, DateStyle::Iso));
+    }
+    let us: Vec<&str> = s.split('/').collect();
+    if us.len() == 3 {
+        let m = digits(us[0], 1, 2)?;
+        let d = digits(us[1], 1, 2)?;
+        let y = match us[2].len() {
+            2 => {
+                let yy = digits(us[2], 2, 2)? as i32;
+                if yy < 30 { 2000 + yy } else { 1900 + yy }
+            }
+            4 => digits(us[2], 4, 4)? as i32,
+            _ => return None,
+        };
+        return valid(y, m, d).map(|n| (n, DateStyle::Short));
+    }
+    None
+}
+
+/// The text to put in the editor for a number shown as a date, so editing a
+/// date shows the date rather than its serial, and committing it unchanged
+/// reads back as the same date. `None` when the number is not a whole-day
+/// date (a time of day would be lost) or the format is not a date.
+pub fn date_edit_text(value: f64, format: &NumberFormat) -> Option<String> {
+    let style = match format {
+        NumberFormat::Date { style: DateStyle::Iso } => DateStyle::Iso,
+        NumberFormat::Date { .. } => DateStyle::Short,
+        _ => return None,
+    };
+    if value.fract() != 0.0 || value < 1.0 || value == 60.0 {
+        return None;
+    }
+    let text = format_date(value, style);
+    (parse_date_entry(&text).map(|(n, _)| n) == Some(value)).then_some(text)
+}
+
 /// Parse a string that looks like a formatted number with commas, optional currency
 /// symbol, optional negative sign or parenthesized negative.
 ///
@@ -2673,5 +2738,37 @@ mod tests {
             other => panic!("expected Number(1234.56), got {:?}", other),
         }
         assert!(matches!(CellValue::from_input("ACME, Inc."), CellValue::Text(_)));
+    }
+
+    #[test]
+    fn typed_dates_are_recognized_strictly() {
+        let serial = date_to_serial(2026, 12, 2);
+        assert_eq!(parse_date_entry("2026-12-02"), Some((serial, DateStyle::Iso)));
+        assert_eq!(parse_date_entry(" 12/2/2026 "), Some((serial, DateStyle::Short)));
+        assert_eq!(parse_date_entry("12/02/26"), Some((serial, DateStyle::Short)));
+        assert_eq!(parse_date_entry("1/1/30"), Some((date_to_serial(1930, 1, 1), DateStyle::Short)));
+        assert_eq!(parse_date_entry("2/29/2028"), Some((date_to_serial(2028, 2, 29), DateStyle::Short)));
+        for text in [
+            "1/2", "1-2", "12-2-2026", "2026/12/02", "2/31/2026", "2/29/2027", "13/1/2026",
+            "0/1/2026", "1/0/2026", "2026-1-2x", "+1/2/2026", "1/2/026", "1/2/20266",
+            "2/29/1900", "1/1/1899", "Q1/2/2026", "PN-2026-12", "", "2026-12-02 10:00",
+        ] {
+            assert_eq!(parse_date_entry(text), None, "{text:?} must stay text");
+        }
+    }
+
+    #[test]
+    fn date_edit_text_round_trips() {
+        let serial = date_to_serial(2026, 12, 2);
+        let short = NumberFormat::Date { style: DateStyle::Short };
+        let long = NumberFormat::Date { style: DateStyle::Long };
+        let iso = NumberFormat::Date { style: DateStyle::Iso };
+        assert_eq!(date_edit_text(serial, &short).as_deref(), Some("12/2/2026"));
+        assert_eq!(date_edit_text(serial, &long).as_deref(), Some("12/2/2026"));
+        assert_eq!(date_edit_text(serial, &iso).as_deref(), Some("2026-12-02"));
+        assert_eq!(date_edit_text(serial + 0.5, &short), None, "a time of day would be lost");
+        assert_eq!(date_edit_text(serial, &NumberFormat::General), None);
+        assert_eq!(date_edit_text(serial, &NumberFormat::DateTime), None);
+        assert_eq!(date_edit_text(60.0, &short), None, "Excel's phantom 2/29/1900");
     }
 }
