@@ -1667,3 +1667,488 @@ fn cond_format_rule_input_keeps_caret_visible_for_wide_rule(cx: &mut TestAppCont
     .unwrap();
     assert_caret_inside_input(vcx, "after crossing viewport right back to end");
 }
+
+/// #173: Compact Format row creates a rule from `=A1<0` + Bold + Red text
+/// without `->` syntax, keeps focus/caret in the dialog, saves and reopens it,
+/// adds and clears fill independently, and discards changes on Cancel.
+#[gpui::test]
+fn cond_format_format_row_creates_reopens_edits_and_cancels_without_syntax(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{KeyDownEvent, Keystroke, Modifiers, VisualTestContext};
+    use visigrid_engine::cond_format::CondStyle;
+
+    let view = setup(cx);
+    let mut vcx = VisualTestContext::from_window(view.into(), cx);
+    let vcx = &mut vcx;
+
+    let type_text = |vcx: &mut VisualTestContext, text: &str| {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            let key = if ch == ' ' { "space".to_string() } else { s.clone() };
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key,
+                    key_char: Some(s),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            });
+        }
+    };
+
+    let click_selector = |vcx: &mut VisualTestContext, selector: &'static str| {
+        vcx.run_until_parked();
+        let center = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing debug_bounds({selector})"))
+            .center();
+        vcx.simulate_click(center, Modifiers::none());
+        vcx.run_until_parked();
+    };
+
+    // Populate A1=-5 (matches =A1<0) and A2=10 (does not match), select A1:A2.
+    view.update(vcx, |app, window, cx| {
+        window.focus(&app.focus_handle, cx);
+        app.wb_mut(cx, |wb| {
+            wb.set_cell_value_tracked(0, 0, 0, "-5");
+            wb.set_cell_value_tracked(0, 1, 0, "10");
+        });
+        app.view_state.set_range((0, 0), (1, 0));
+        app.show_add_cond_format(cx);
+    })
+    .unwrap();
+    vcx.run_until_parked();
+
+    // Enter formula without `->` syntax, then choose Bold + Dark Red text.
+    type_text(vcx, "=A1<0");
+    click_selector(vcx, "cf-format-bold");
+    click_selector(vcx, "cf-format-text-color");
+    click_selector(vcx, "cf-color-std-0"); // Dark Red #C00000
+
+    // Sample preview and text-clear button exist; fill-clear does not.
+    assert!(vcx.debug_bounds("cf-format-preview").is_some());
+    assert!(vcx.debug_bounds("cf-format-text-clear").is_some());
+    assert!(vcx.debug_bounds("cf-format-fill-clear").is_none());
+
+    // Clicking controls must keep focus in the dialog: arrows move the rule
+    // caret rather than the underlying grid selection.
+    vcx.simulate_keystrokes("left right");
+    vcx.run_until_parked();
+    view.read_with(vcx, |app, _| {
+        assert_eq!(app.selection_range(), ((0, 0), (1, 0)));
+        assert_eq!(app.cf_input, "=A1<0");
+        assert_eq!(app.cf_input_cursor, "=A1<0".len());
+        assert_eq!(app.cf_preview_matches, Some((1, 2)));
+        assert!(app.cf_input_error.is_none());
+    })
+    .unwrap();
+
+    // Confirm with Enter and verify saved rule.
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let rule_id = view
+        .read_with(vcx, |app, cx| {
+            assert_eq!(app.mode, crate::mode::Mode::Navigation);
+            let rules: Vec<_> = app.sheet(cx).cond_formats.iter().collect();
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].predicate, "=A1<0");
+            match &rules[0].style {
+                CondStyle::Inline(ov) => {
+                    assert_eq!(ov.bold, Some(true));
+                    assert_eq!(ov.font_color, Some(Some([192, 0, 0, 255])));
+                    assert_eq!(ov.background_color, None);
+                }
+                other => panic!("expected Inline style, got {other:?}"),
+            }
+            rules[0].id
+        })
+        .unwrap();
+
+    // Reopen saved rule, add a fill color, verify text & fill stay in sync,
+    // then clear the fill color independently.
+    view.update(vcx, |app, _, cx| app.edit_cf_rule(rule_id, cx))
+        .unwrap();
+    click_selector(vcx, "cf-format-fill-color");
+    click_selector(vcx, "cf-color-std-3"); // Yellow #FFFF00
+    assert!(vcx.debug_bounds("cf-format-fill-clear").is_some());
+    view.read_with(vcx, |app, _| {
+        assert!(app.cf_input.contains("bg=#FFFF00"), "cf_input={}", app.cf_input);
+        assert!(app.cf_input.contains("fg=#C00000"), "cf_input={}", app.cf_input);
+        assert!(app.cf_input.contains("bold"), "cf_input={}", app.cf_input);
+    })
+    .unwrap();
+
+    click_selector(vcx, "cf-format-fill-clear");
+    assert!(vcx.debug_bounds("cf-format-fill-clear").is_none());
+    assert!(vcx.debug_bounds("cf-format-text-clear").is_some());
+    view.read_with(vcx, |app, _| {
+        assert!(!app.cf_input.contains("bg="), "cf_input={}", app.cf_input);
+        assert!(app.cf_input.contains("fg=#C00000"), "cf_input={}", app.cf_input);
+        assert!(app.cf_input.contains("bold"), "cf_input={}", app.cf_input);
+    })
+    .unwrap();
+
+    // Add a fill again and Cancel with Escape: saved rule must remain unchanged.
+    click_selector(vcx, "cf-format-fill-color");
+    click_selector(vcx, "cf-color-std-4");
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    view.read_with(vcx, |app, cx| {
+        assert_eq!(app.mode, crate::mode::Mode::Navigation);
+        let rule = app.sheet(cx).cond_formats.get(rule_id).unwrap();
+        match &rule.style {
+            CondStyle::Inline(ov) => {
+                assert_eq!(ov.bold, Some(true));
+                assert_eq!(ov.font_color, Some(Some([192, 0, 0, 255])));
+                assert_eq!(ov.background_color, None);
+            }
+            other => panic!("Cancel must preserve saved rule, got {other:?}"),
+        }
+    })
+    .unwrap();
+}
+
+/// #173: Confirming an existing rule without edits preserves Named presets
+/// (e.g. `red` -> Error), Inline styles, and `like(ref)` snapshots verbatim.
+/// Customizing a rule via Format controls preserves unrelated attributes and
+/// materializes presets only on edit.
+#[gpui::test]
+fn cond_format_format_row_preserves_presets_like_and_unrelated_attributes(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{KeyDownEvent, Keystroke, Modifiers, VisualTestContext};
+    use visigrid_engine::cell::CellStyle;
+    use visigrid_engine::cond_format::CondStyle;
+
+    let view = setup(cx);
+    let mut vcx = VisualTestContext::from_window(view.into(), cx);
+    let vcx = &mut vcx;
+
+    let type_text = |vcx: &mut VisualTestContext, text: &str| {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            let key = if ch == ' ' { "space".to_string() } else { s.clone() };
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key,
+                    key_char: Some(s),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            });
+        }
+    };
+
+    let click_selector = |vcx: &mut VisualTestContext, selector: &'static str| {
+        vcx.run_until_parked();
+        let center = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing debug_bounds({selector})"))
+            .center();
+        vcx.simulate_click(center, Modifiers::none());
+        vcx.run_until_parked();
+    };
+
+    // Format Z1 with italic + blue text for like(Z1).
+    view.update(vcx, |app, window, cx| {
+        window.focus(&app.focus_handle, cx);
+        app.wb_mut(cx, |wb| {
+            let mut fmt = wb.sheet(0).unwrap().get_format(0, 25);
+            fmt.italic = true;
+            fmt.font_color = Some([0, 112, 192, 255]);
+            wb.sheet_mut(0).unwrap().set_format(0, 25, fmt);
+        });
+    })
+    .unwrap();
+
+    // Add 3 rules via typed syntax: preset `red`, inline italic+fill, like(Z1).
+    for rule_text in [
+        "=A1<0 -> red",
+        "=A1>0 -> italic, bg=#FDE2E2",
+        "=A1=0 -> like(Z1)",
+    ] {
+        view.update(vcx, |app, _, cx| app.show_add_cond_format(cx))
+            .unwrap();
+        type_text(vcx, rule_text);
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+    }
+
+    // Clear Z1's format to verify reopening like(Z1) preserves its snapshot.
+    view.update(vcx, |app, _, cx| {
+        app.wb_mut(cx, |wb| {
+            wb.sheet_mut(0)
+                .unwrap()
+                .set_format(0, 25, Default::default());
+        });
+    })
+    .unwrap();
+
+    let before_rules: Vec<_> = view
+        .read_with(vcx, |app, cx| app.sheet(cx).cond_formats.iter().cloned().collect())
+        .unwrap();
+    assert_eq!(before_rules.len(), 3);
+    assert_eq!(before_rules[0].style, CondStyle::Named(CellStyle::Error));
+    assert!(matches!(before_rules[1].style, CondStyle::Inline(_)));
+    assert!(matches!(before_rules[2].style, CondStyle::Like { .. }));
+
+    // Reopen each rule and confirm without edits: everything preserved verbatim.
+    for rule in &before_rules {
+        view.update(vcx, |app, _, cx| app.edit_cf_rule(rule.id, cx))
+            .unwrap();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+    }
+    let after_noop: Vec<_> = view
+        .read_with(vcx, |app, cx| app.sheet(cx).cond_formats.iter().cloned().collect())
+        .unwrap();
+    assert_eq!(after_noop, before_rules);
+
+    // Edit the inline (italic + fill) rule: toggling Bold preserves italic & fill.
+    let inline_id = before_rules[1].id;
+    view.update(vcx, |app, _, cx| app.edit_cf_rule(inline_id, cx))
+        .unwrap();
+    click_selector(vcx, "cf-format-bold");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    view.read_with(vcx, |app, cx| {
+        let rule = app.sheet(cx).cond_formats.get(inline_id).unwrap();
+        match &rule.style {
+            CondStyle::Inline(ov) => {
+                assert_eq!(ov.bold, Some(true));
+                assert_eq!(ov.italic, Some(true));
+                assert_eq!(ov.background_color, Some(Some([0xFD, 0xE2, 0xE2, 255])));
+            }
+            other => panic!("expected Inline with bold+italic+fill, got {other:?}"),
+        }
+    })
+    .unwrap();
+
+    // Edit the Named(Error) preset: toggling Bold converts to explicit Inline
+    // while preserving Error's canonical text color, fill color, and borders.
+    let preset_id = before_rules[0].id;
+    view.update(vcx, |app, _, cx| app.edit_cf_rule(preset_id, cx))
+        .unwrap();
+    click_selector(vcx, "cf-format-bold");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    view.read_with(vcx, |app, cx| {
+        let rule = app.sheet(cx).cond_formats.get(preset_id).unwrap();
+        let mut expected = CellStyle::Error.resolved();
+        expected.bold = Some(true);
+        assert_eq!(rule.style, CondStyle::Inline(expected));
+    })
+    .unwrap();
+}
+
+/// #173: Quoted `->` inside a formula string (including Excel-style escaped
+/// quotes `""`) must not be mistaken for the rule/style delimiter by either
+/// parsing or Format-control edits.
+#[gpui::test]
+fn cond_format_quoted_arrow_formula_and_escaped_quotes_are_not_truncated(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{KeyDownEvent, Keystroke, Modifiers, VisualTestContext};
+    use visigrid_engine::cond_format::CondStyle;
+
+    let view = setup(cx);
+    let mut vcx = VisualTestContext::from_window(view.into(), cx);
+    let vcx = &mut vcx;
+
+    let type_text = |vcx: &mut VisualTestContext, text: &str| {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            let key = if ch == ' ' { "space".to_string() } else { s.clone() };
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key,
+                    key_char: Some(s),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            });
+        }
+    };
+
+    let click_selector = |vcx: &mut VisualTestContext, selector: &'static str| {
+        vcx.run_until_parked();
+        let center = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing debug_bounds({selector})"))
+            .center();
+        vcx.simulate_click(center, Modifiers::none());
+        vcx.run_until_parked();
+    };
+
+    // Case 1: `=A1="->"` + click Bold -> save preserves exact predicate.
+    view.update(vcx, |app, window, cx| {
+        window.focus(&app.focus_handle, cx);
+        app.show_add_cond_format(cx);
+    })
+    .unwrap();
+    type_text(vcx, r#"=A1="->""#);
+    click_selector(vcx, "cf-format-bold");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    view.read_with(vcx, |app, cx| {
+        assert_eq!(app.mode, crate::mode::Mode::Navigation);
+        let rules: Vec<_> = app.sheet(cx).cond_formats.iter().collect();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].predicate, r#"=A1="->""#);
+        match &rules[0].style {
+            CondStyle::Inline(ov) => assert_eq!(ov.bold, Some(true)),
+            other => panic!("expected Inline bold, got {other:?}"),
+        }
+    })
+    .unwrap();
+
+    // Case 2: Quoted arrow with Excel-style escaped quotes followed by a real
+    // style suffix `-> italic`, then click Bold -> both italic and bold kept.
+    view.update(vcx, |app, _, cx| app.show_add_cond_format(cx))
+        .unwrap();
+    type_text(vcx, r#"=A1="say ""->"" hi" -> italic"#);
+    click_selector(vcx, "cf-format-bold");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    view.read_with(vcx, |app, cx| {
+        assert_eq!(app.mode, crate::mode::Mode::Navigation);
+        let rules: Vec<_> = app.sheet(cx).cond_formats.iter().collect();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1].predicate, r#"=A1="say ""->"" hi""#);
+        match &rules[1].style {
+            CondStyle::Inline(ov) => {
+                assert_eq!(ov.bold, Some(true));
+                assert_eq!(ov.italic, Some(true));
+            }
+            other => panic!("expected Inline bold+italic, got {other:?}"),
+        }
+    })
+    .unwrap();
+
+    // Case 3: Single-quoted sheet name (with doubled apostrophe) and bracketed
+    // structured reference containing `->` + click Bold -> save preserves exact predicate.
+    for (idx, formula) in [
+        "='Sales->West'!A1>0",
+        "='O''Brien->West'!A1>0",
+        "=SUM(Sales[Cost->Price])>0",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        view.update(vcx, |app, _, cx| app.show_add_cond_format(cx))
+            .unwrap();
+        type_text(vcx, formula);
+        click_selector(vcx, "cf-format-bold");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        view.read_with(vcx, |app, cx| {
+            assert_eq!(app.mode, crate::mode::Mode::Navigation);
+            let rules: Vec<_> = app.sheet(cx).cond_formats.iter().collect();
+            assert_eq!(rules.len(), 3 + idx);
+            assert_eq!(rules[2 + idx].predicate, formula);
+            match &rules[2 + idx].style {
+                CondStyle::Inline(ov) => assert_eq!(ov.bold, Some(true)),
+                other => panic!("expected Inline bold for {formula}, got {other:?}"),
+            }
+        })
+        .unwrap();
+    }
+}
+
+/// #173: Clicking Bold while the predicate is incomplete (`=A1< -> italic`)
+/// must preserve `italic` so finishing the predicate yields both bold and
+/// italic. An invalid/incomplete style suffix must never be overwritten from
+/// cached state.
+#[gpui::test]
+fn cond_format_incomplete_predicate_and_invalid_style_preserve_typed_text(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{KeyDownEvent, Keystroke, Modifiers, VisualTestContext};
+    use visigrid_engine::cond_format::CondStyle;
+
+    let view = setup(cx);
+    let mut vcx = VisualTestContext::from_window(view.into(), cx);
+    let vcx = &mut vcx;
+
+    let type_text = |vcx: &mut VisualTestContext, text: &str| {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            let key = if ch == ' ' { "space".to_string() } else { s.clone() };
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key,
+                    key_char: Some(s),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            });
+        }
+    };
+
+    let click_selector = |vcx: &mut VisualTestContext, selector: &'static str| {
+        vcx.run_until_parked();
+        let center = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing debug_bounds({selector})"))
+            .center();
+        vcx.simulate_click(center, Modifiers::none());
+        vcx.run_until_parked();
+    };
+
+    // Case 1: Type `=A1< -> italic`, click Bold, finish predicate as `=A1<0`, save.
+    view.update(vcx, |app, window, cx| {
+        window.focus(&app.focus_handle, cx);
+        app.show_add_cond_format(cx);
+    })
+    .unwrap();
+    type_text(vcx, "=A1< -> italic");
+    click_selector(vcx, "cf-format-bold");
+
+    // Move caret to immediately after `=A1<` and type `0`.
+    let steps_left = view
+        .read_with(vcx, |app, _| {
+            assert!(app.cf_input.contains("italic"), "italic lost: {}", app.cf_input);
+            assert!(app.cf_input.contains("bold"), "bold missing: {}", app.cf_input);
+            app.cf_input[..app.cf_input_cursor].chars().count() - "=A1<".chars().count()
+        })
+        .unwrap();
+    for _ in 0..steps_left {
+        vcx.simulate_keystrokes("left");
+    }
+    type_text(vcx, "0");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    view.read_with(vcx, |app, cx| {
+        assert_eq!(app.mode, crate::mode::Mode::Navigation);
+        let rules: Vec<_> = app.sheet(cx).cond_formats.iter().collect();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].predicate, "=A1<0");
+        match &rules[0].style {
+            CondStyle::Inline(ov) => {
+                assert_eq!(ov.bold, Some(true));
+                assert_eq!(ov.italic, Some(true));
+            }
+            other => panic!("expected Inline bold+italic, got {other:?}"),
+        }
+    })
+    .unwrap();
+
+    // Case 2: Invalid style suffix (`=A1<0 -> bogus`) + click Bold must keep
+    // user's text intact and surface feedback rather than overwriting from cache.
+    view.update(vcx, |app, _, cx| app.show_add_cond_format(cx))
+        .unwrap();
+    type_text(vcx, "=A1<0 -> warning");
+    // Now turn warning into an invalid style suffix.
+    type_text(vcx, "xyz");
+    click_selector(vcx, "cf-format-bold");
+    view.read_with(vcx, |app, _| {
+        assert_eq!(app.cf_input, "=A1<0 -> warningxyz");
+        assert!(app.cf_input_error.is_some(), "expected style error feedback");
+    })
+    .unwrap();
+}
