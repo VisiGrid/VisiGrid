@@ -722,6 +722,14 @@ pub(crate) fn handle_key_down(
                 this.cf_input_backspace(cx);
                 return;
             }
+            "left" => {
+                this.cf_input_cursor_left(cx);
+                return;
+            }
+            "right" => {
+                this.cf_input_cursor_right(cx);
+                return;
+            }
             _ => {}
         }
         if let Some(key_char) = &event.keystroke.key_char {

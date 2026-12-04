@@ -3,7 +3,10 @@
 use gpui::{prelude::FluentBuilder, *};
 
 use crate::{
-    app::Spreadsheet, cond_format_ui::format_range_label, theme::TokenKey, ui::modal_overlay,
+    app::Spreadsheet,
+    cond_format_ui::{format_range_label, split_rule_input_at_caret},
+    theme::TokenKey,
+    ui::modal_overlay,
 };
 
 pub(crate) fn render_add_cond_format_dialog(
@@ -25,6 +28,10 @@ pub(crate) fn render_add_cond_format_dialog(
     } else {
         "Highlight selected cells when a rule is true."
     };
+    let (before_caret, after_caret) =
+        split_rule_input_at_caret(&app.cf_input, app.cf_input_cursor);
+    let before_caret = before_caret.to_string();
+    let after_caret = after_caret.to_string();
     let empty = app.cf_input.trim().is_empty();
     let error = app.cf_input_error.clone();
     let range_label = format_range_label(&app.cf_target);
@@ -167,15 +174,34 @@ pub(crate) fn render_add_cond_format_dialog(
                         )
                         .child(
                             div()
+                                .flex()
+                                .items_center()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .text_ellipsis()
                                 .font_family("IBM Plex Mono")
                                 .text_size(px(14.0))
                                 .text_color(text)
-                                .child(app.cf_input.clone()),
+                                .when(!before_caret.is_empty(), |d| {
+                                    d.child(div().whitespace_nowrap().child(before_caret))
+                                })
+                                .child(
+                                    div()
+                                        .id("conditional-format-rule-caret")
+                                        .debug_selector(|| "conditional-format-rule-caret".into())
+                                        .w(px(1.0))
+                                        .h(px(18.0))
+                                        .flex_shrink_0()
+                                        .bg(accent),
+                                )
+                                .when(!after_caret.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "conditional-format-rule-after".into())
+                                            .whitespace_nowrap()
+                                            .child(after_caret),
+                                    )
+                                }),
                         )
-                        .child(div().w(px(1.0)).h(px(18.0)).flex_shrink_0().bg(accent))
                         .when(empty, |d| {
                             d.child(
                                 div()
