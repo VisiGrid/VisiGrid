@@ -108,6 +108,7 @@ mod session_server;
 mod settings;
 mod structured_results;
 mod sheet_ops;
+mod typed_dates;
 mod sort_filter;
 mod table_filter_ui;
 mod table_edit;

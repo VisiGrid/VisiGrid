@@ -4358,7 +4358,7 @@ impl Spreadsheet {
         } else {
             // Start editing then insert newline
             let (row, col) = self.view_state.active_cell();
-            self.edit_original = self.sheet(cx).get_raw(row, col);
+            self.edit_original = self.sheet(cx).get_edit_text(row, col);
             self.clear_edit_marks();
             self.edit_value = self.edit_original.clone();
             self.edit_cursor = self.edit_value.len();

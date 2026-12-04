@@ -27,9 +27,9 @@ pub fn render_formula_bar(app: &Spreadsheet, window: &Window, cx: &mut Context<S
     } else if let Some((sheet, endpoint_row)) =
         app.review_endpoint_sheet_row(app.sheet(cx).id, data_row)
     {
-        sheet.get_raw(endpoint_row, view_col)
+        sheet.get_edit_text(endpoint_row, view_col)
     } else {
-        app.sheet(cx).get_raw(data_row, view_col)
+        app.sheet(cx).get_edit_text(data_row, view_col)
     };
 
     // Theme colors
