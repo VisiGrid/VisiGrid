@@ -2028,6 +2028,35 @@ fn cond_format_quoted_arrow_formula_and_escaped_quotes_are_not_truncated(
         }
     })
     .unwrap();
+
+    // Case 3: Single-quoted sheet name (with doubled apostrophe) and bracketed
+    // structured reference containing `->` + click Bold -> save preserves exact predicate.
+    for (idx, formula) in [
+        "='Sales->West'!A1>0",
+        "='O''Brien->West'!A1>0",
+        "=SUM(Sales[Cost->Price])>0",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        view.update(vcx, |app, _, cx| app.show_add_cond_format(cx))
+            .unwrap();
+        type_text(vcx, formula);
+        click_selector(vcx, "cf-format-bold");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        view.read_with(vcx, |app, cx| {
+            assert_eq!(app.mode, crate::mode::Mode::Navigation);
+            let rules: Vec<_> = app.sheet(cx).cond_formats.iter().collect();
+            assert_eq!(rules.len(), 3 + idx);
+            assert_eq!(rules[2 + idx].predicate, formula);
+            match &rules[2 + idx].style {
+                CondStyle::Inline(ov) => assert_eq!(ov.bold, Some(true)),
+                other => panic!("expected Inline bold for {formula}, got {other:?}"),
+            }
+        })
+        .unwrap();
+    }
 }
 
 /// #173: Clicking Bold while the predicate is incomplete (`=A1< -> italic`)

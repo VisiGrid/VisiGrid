@@ -108,31 +108,53 @@ pub fn parse_style(
     Ok(CondStyle::Inline(ov))
 }
 
-/// Split a rule line at the last `->` outside double-quoted formula strings.
-/// Excel-style escaped quotes (`""`) inside a string stay inside the string.
+/// Split a rule line at the last `->` outside double-quoted formula strings,
+/// single-quoted sheet names, and bracketed structured references.
+/// Excel-style doubled quotes (`""` in strings, `''` in sheet names) and
+/// structured-reference bracket escapes are respected.
 pub(crate) fn split_rule_delimiter(input: &str) -> Option<(&str, &str)> {
     let bytes = input.as_bytes();
-    let mut in_quotes = false;
     let mut last_arrow = None;
     let mut i = 0;
     while i < bytes.len() {
-        if in_quotes {
-            if bytes[i] == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    i += 2;
-                    continue;
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
                 }
-                in_quotes = false;
             }
-            i += 1;
-        } else if bytes[i] == b'"' {
-            in_quotes = true;
-            i += 1;
-        } else if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            last_arrow = Some(i);
-            i += 2;
-        } else {
-            i += 1;
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' => match visigrid_engine::formula::structured::bracket_len(&input[i..]) {
+                Ok(len) => i += len,
+                Err(_) => break,
+            },
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                last_arrow = Some(i);
+                i += 2;
+            }
+            _ => i += 1,
         }
     }
     last_arrow.map(|idx| (&input[..idx], &input[idx + 2..]))
@@ -959,6 +981,23 @@ mod tests {
         assert_eq!(pred, r#"=A1="say ""->"" hi""#);
         assert!(matches!(style, CondStyle::Inline(ov) if ov.bold == Some(true)));
         assert!(split_rule_delimiter(r#"=A1="->""#).is_none());
+
+        // Single-quoted sheet names (including doubled apostrophes) and
+        // bracketed structured references containing `->`.
+        for bare in [
+            "='Sales->West'!A1>0",
+            "='O''Brien->West'!A1>0",
+            "=SUM(Sales[Cost->Price])>0",
+        ] {
+            assert!(
+                split_rule_delimiter(bare).is_none(),
+                "bare formula should have no style suffix: {bare}"
+            );
+            let with_style = format!("{bare} -> italic");
+            let (pred, style) = parse_rule_input(&with_style, &no_template).unwrap();
+            assert_eq!(pred, bare);
+            assert!(matches!(style, CondStyle::Inline(ov) if ov.italic == Some(true)));
+        }
     }
 
     #[test]
