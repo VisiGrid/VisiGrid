@@ -108,30 +108,44 @@ pub fn parse_style(
     Ok(CondStyle::Inline(ov))
 }
 
+/// Split a rule line at the last `->` outside double-quoted formula strings.
+/// Excel-style escaped quotes (`""`) inside a string stay inside the string.
+pub(crate) fn split_rule_delimiter(input: &str) -> Option<(&str, &str)> {
+    let bytes = input.as_bytes();
+    let mut in_quotes = false;
+    let mut last_arrow = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_quotes {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+            }
+            i += 1;
+        } else if bytes[i] == b'"' {
+            in_quotes = true;
+            i += 1;
+        } else if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            last_arrow = Some(i);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    last_arrow.map(|idx| (&input[..idx], &input[idx + 2..]))
+}
+
 /// Parse a full rule line: "=PREDICATE -> STYLE".
-/// Returns (predicate, style).
+/// Routes through [`resolve_cf_draft_input`] so legacy syntax tests exercise
+/// the exact parser the dialog uses.
 pub fn parse_rule_input(
     input: &str,
     template_lookup: &dyn Fn(usize, usize) -> CellFormat,
 ) -> Result<(String, CondStyle), String> {
-    let input = input.trim();
-    let Some((pred, style_text)) = input.rsplit_once("->") else {
-        return Err("Expected: =PREDICATE -> STYLE  (e.g. =A1>100 -> warning)".into());
-    };
-    let pred = pred.trim();
-    if pred.is_empty() {
-        return Err("Missing predicate before '->'".into());
-    }
-    let pred = if pred.starts_with('=') {
-        pred.to_string()
-    } else {
-        format!("={}", pred)
-    };
-    // Validate the predicate parses as a formula now, so errors surface in
-    // the dialog instead of a silently-inert rule.
-    visigrid_engine::formula::parser::parse(&pred)
-        .map_err(|e| format!("Predicate error: {}", e))?;
-    let style = parse_style(style_text, template_lookup)?;
+    let (pred, style, _) = resolve_cf_draft_input(input, None, template_lookup)?;
     Ok((pred, style))
 }
 
@@ -309,7 +323,35 @@ impl Spreadsheet {
         cx: &mut Context<Self>,
         mutate: impl FnOnce(&mut CellFormatOverride),
     ) {
-        let mut ov = effective_cf_override(self.cf_style.as_ref());
+        let delimiter_split = split_rule_delimiter(&self.cf_input)
+            .map(|(pred, style)| (pred.to_string(), style.to_string()));
+        let base_style = if let Some((_, ref style_raw)) = delimiter_split {
+            let sheet_index = self
+                .cf_draft
+                .as_ref()
+                .and_then(|d| d.validate(self.wb(cx)).ok())
+                .unwrap_or_else(|| self.sheet_index(cx));
+            let parsed = {
+                let sheet = self.wb(cx).sheet(sheet_index).unwrap();
+                parse_draft_style_half(style_raw, self.cf_style.as_ref(), &|r, c| {
+                    sheet.get_format(r, c)
+                })
+            };
+            match parsed {
+                Ok((style, _)) => Some(style),
+                Err(error) => {
+                    // Never overwrite an incomplete or invalid typed style from
+                    // cached state; keep the user's text and surface feedback.
+                    self.cf_input_error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            self.cf_style.clone()
+        };
+
+        let mut ov = effective_cf_override(base_style.as_ref());
         mutate(&mut ov);
         self.cf_style = if ov == CellFormatOverride::default() {
             None
@@ -318,7 +360,7 @@ impl Spreadsheet {
         };
         // Keep any explicit `-> style` suffix in cf_input synchronized so the
         // text field and Format controls never disagree.
-        if let Some((pred_part, _)) = self.cf_input.rsplit_once("->") {
+        if let Some((pred_part, _)) = delimiter_split {
             let pred_trimmed = pred_part.trim_end();
             self.cf_input = match &self.cf_style {
                 Some(style) => format!("{pred_trimmed} -> {}", style_to_text(style)),
@@ -431,12 +473,26 @@ impl Spreadsheet {
                 .ok_or("Reopen the conditional-format editor.")?;
             let index = draft.validate(self.wb(cx))?;
             let sheet = self.wb(cx).sheet(index).unwrap();
+            // Parse any explicit `-> style` suffix independently of predicate
+            // validity so controls and preview stay in sync while editing an
+            // incomplete formula.
+            if let Some((_, style_raw)) = split_rule_delimiter(self.cf_input.trim()) {
+                if let Ok((_, Some(synced))) =
+                    parse_draft_style_half(style_raw, self.cf_style.as_ref(), &|r, c| {
+                        sheet.get_format(r, c)
+                    })
+                {
+                    parsed_style_sync = Some(synced);
+                }
+            }
             let (predicate, style, synced) = resolve_cf_draft_input(
                 &self.cf_input,
-                self.cf_style.as_ref(),
+                parsed_style_sync.as_ref().or(self.cf_style.as_ref()),
                 &|r, c| sheet.get_format(r, c),
             )?;
-            parsed_style_sync = synced;
+            if synced.is_some() {
+                parsed_style_sync = synced;
+            }
             let store = draft.build(&predicate, style)?;
             for rule in store.iter() {
                 plan::validate_rule(sheet, rule)?;
@@ -740,22 +796,39 @@ pub(crate) fn effective_cf_override(style: Option<&CondStyle>) -> CellFormatOver
     }
 }
 
+/// Parse the style half of a `-> style` draft independently of predicate
+/// validity. Preserves `current_style` verbatim when `style_raw.trim()` still
+/// matches `style_to_text(current_style)`.
+fn parse_draft_style_half(
+    style_raw: &str,
+    current_style: Option<&CondStyle>,
+    template_lookup: &dyn Fn(usize, usize) -> CellFormat,
+) -> Result<(CondStyle, Option<CondStyle>), String> {
+    if let Some(existing) = current_style {
+        if style_raw.trim() == style_to_text(existing) {
+            return Ok((existing.clone(), None));
+        }
+    }
+    let parsed = parse_style(style_raw, template_lookup)?;
+    Ok((parsed.clone(), Some(parsed)))
+}
+
 /// Resolve `(predicate, style, synced_style)` from the single dialog draft.
 ///
-/// - When `input` contains `->`, the typed style is authoritative. If the typed
-///   style text matches `style_to_text(current_style)`, `current_style` is kept
-///   intact (preserving `Named` presets, `Like` snapshots, and unserialized
-///   `Inline` properties such as borders). Otherwise the typed style is parsed
-///   and returned in `synced_style` so controls stay in sync.
-/// - When `input` has no `->`, `input` is parsed as a predicate formula and
-///   paired with `current_style` chosen via the Format controls.
+/// - When `input` contains a `->` outside quoted strings, the typed style is
+///   authoritative. If the typed style text matches `style_to_text(current_style)`,
+///   `current_style` is kept intact (preserving `Named` presets, `Like` snapshots,
+///   and unserialized `Inline` properties such as borders). Otherwise the typed
+///   style is parsed and returned in `synced_style` so controls stay in sync.
+/// - When `input` has no unquoted `->`, `input` is parsed as a predicate formula
+///   and paired with `current_style` chosen via the Format controls.
 pub(crate) fn resolve_cf_draft_input(
     input: &str,
     current_style: Option<&CondStyle>,
     template_lookup: &dyn Fn(usize, usize) -> CellFormat,
 ) -> Result<(String, CondStyle, Option<CondStyle>), String> {
     let trimmed = input.trim();
-    if let Some((pred_raw, style_raw)) = trimmed.rsplit_once("->") {
+    if let Some((pred_raw, style_raw)) = split_rule_delimiter(trimmed) {
         let pred = pred_raw.trim();
         if pred.is_empty() {
             return Err("Missing predicate before '->'".into());
@@ -767,13 +840,8 @@ pub(crate) fn resolve_cf_draft_input(
         };
         visigrid_engine::formula::parser::parse(&pred)
             .map_err(|e| format!("Predicate error: {e}"))?;
-        if let Some(existing) = current_style {
-            if style_raw.trim() == style_to_text(existing) {
-                return Ok((pred, existing.clone(), None));
-            }
-        }
-        let parsed = parse_style(style_raw, template_lookup)?;
-        return Ok((pred, parsed.clone(), Some(parsed)));
+        let (style, synced) = parse_draft_style_half(style_raw, current_style, template_lookup)?;
+        return Ok((pred, style, synced));
     }
     if trimmed.is_empty() {
         return Err("Enter a formula and choose a format (or add '-> style').".into());
@@ -881,10 +949,16 @@ mod tests {
 
     #[test]
     fn arrow_inside_predicate_string_is_ok() {
-        // rsplit_once means a literal "->" inside the predicate text would
-        // mis-split; but ">" comparisons parse fine
         let (pred, _) = parse_rule_input("=A1>-5 -> error", &no_template).unwrap();
         assert_eq!(pred, "=A1>-5");
+        let (pred, style) = parse_rule_input(r#"=A1="->" -> error"#, &no_template).unwrap();
+        assert_eq!(pred, r#"=A1="->""#);
+        assert_eq!(style, CondStyle::Named(CellStyle::Error));
+        let (pred, style) =
+            parse_rule_input(r#"=A1="say ""->"" hi" -> bold"#, &no_template).unwrap();
+        assert_eq!(pred, r#"=A1="say ""->"" hi""#);
+        assert!(matches!(style, CondStyle::Inline(ov) if ov.bold == Some(true)));
+        assert!(split_rule_delimiter(r#"=A1="->""#).is_none());
     }
 
     #[test]
