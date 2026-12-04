@@ -981,7 +981,7 @@ pub fn render_spreadsheet(app: &mut Spreadsheet, window: &mut Window, cx: &mut C
             div.child(named_range_dialogs::render_create_named_range_dialog(app, cx))
         })
         .when(show_add_cond_format, |div| {
-            div.child(cond_format_dialog::render_add_cond_format_dialog(app, cx))
+            div.child(cond_format_dialog::render_add_cond_format_dialog(app, window, cx))
         })
         .when(show_edit_description, |div| {
             div.child(named_range_dialogs::render_edit_description_dialog(app))

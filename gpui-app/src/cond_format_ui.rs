@@ -266,6 +266,7 @@ impl Spreadsheet {
         ));
         self.cf_input.clear();
         self.cf_input_cursor = 0;
+        self.cf_input_scroll_x.set(0.0);
         self.cf_input_error = None;
         self.cf_preview_matches = None;
         self.mode = Mode::AddCondFormat;
@@ -281,6 +282,7 @@ impl Spreadsheet {
         self.mode = Mode::Navigation;
         self.cf_input.clear();
         self.cf_input_cursor = 0;
+        self.cf_input_scroll_x.set(0.0);
         self.cf_input_error = None;
         cx.notify();
     }
@@ -629,6 +631,7 @@ impl Spreadsheet {
         self.cf_target = rule.ranges.clone();
         self.cf_input = format!("{} -> {}", rule.predicate, style_to_text(&rule.style));
         self.cf_input_cursor = self.cf_input.len();
+        self.cf_input_scroll_x.set(0.0);
         self.cf_draft = Some(plan::Draft::new(
             self.wb(cx),
             self.sheet_index(cx),
