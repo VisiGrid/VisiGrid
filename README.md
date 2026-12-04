@@ -445,4 +445,4 @@ Issues and pull requests are welcome.
 CSV fixture that reproduces the issue. Every confirmed diff bug becomes a corpus
 golden test in `tests/cli/diff/` — this is how the contract stays honest.
 
-See the [Roadmap](docs/roadmap.md) for what's next.
+See the [Roadmap](ROADMAP.md) for what's next.
