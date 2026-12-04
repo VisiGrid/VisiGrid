@@ -3,11 +3,19 @@
 use gpui::{prelude::FluentBuilder, *};
 
 use crate::{
-    app::Spreadsheet, cond_format_ui::format_range_label, theme::TokenKey, ui::modal_overlay,
+    app::Spreadsheet,
+    cond_format_ui::{format_range_label, split_rule_input_at_caret},
+    theme::TokenKey,
+    ui::modal_overlay,
 };
+
+// Inner visible width of the 560px dialog's rule input:
+// 560 - 48 (p_6) - 2 (border_1) - 24 (px_3) - 2 (caret width + margin) = 484px.
+const RULE_INPUT_VIEWPORT_WIDTH: f32 = 484.0;
 
 pub(crate) fn render_add_cond_format_dialog(
     app: &Spreadsheet,
+    window: &mut Window,
     cx: &mut Context<Spreadsheet>,
 ) -> impl IntoElement {
     let bg = app.token(TokenKey::PanelBg);
@@ -25,6 +33,40 @@ pub(crate) fn render_add_cond_format_dialog(
     } else {
         "Highlight selected cells when a rule is true."
     };
+    let cursor = app.cf_input_cursor_clamped();
+    let (before_caret, after_caret) = split_rule_input_at_caret(&app.cf_input, cursor);
+    let scroll_x = if app.cf_input.is_empty() {
+        app.cf_input_scroll_x.set(0.0);
+        0.0
+    } else {
+        let shaped = window.text_system().shape_line(
+            app.cf_input.clone().into(),
+            px(14.0),
+            &[TextRun {
+                len: app.cf_input.len(),
+                font: font("IBM Plex Mono"),
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        let caret_x: f32 = shaped.x_for_index(cursor).into();
+        let total_w: f32 = shaped.width.into();
+        let mut scroll = app.cf_input_scroll_x.get();
+        if caret_x < scroll {
+            scroll = caret_x;
+        } else if caret_x > scroll + RULE_INPUT_VIEWPORT_WIDTH {
+            scroll = caret_x - RULE_INPUT_VIEWPORT_WIDTH;
+        }
+        let max_scroll = (total_w - RULE_INPUT_VIEWPORT_WIDTH).max(0.0);
+        scroll = scroll.clamp(0.0, max_scroll);
+        app.cf_input_scroll_x.set(scroll);
+        scroll
+    };
+    let before_caret = before_caret.to_string();
+    let after_caret = after_caret.to_string();
     let empty = app.cf_input.trim().is_empty();
     let error = app.cf_input_error.clone();
     let range_label = format_range_label(&app.cf_target);
@@ -148,6 +190,7 @@ pub(crate) fn render_add_cond_format_dialog(
                 .child(
                     div()
                         .id("conditional-format-rule-input")
+                        .debug_selector(|| "conditional-format-rule-input".into())
                         .h(px(44.0))
                         .px_3()
                         .bg(input_bg)
@@ -167,15 +210,34 @@ pub(crate) fn render_add_cond_format_dialog(
                         )
                         .child(
                             div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .ml(px(-scroll_x))
                                 .font_family("IBM Plex Mono")
                                 .text_size(px(14.0))
                                 .text_color(text)
-                                .child(app.cf_input.clone()),
+                                .when(!before_caret.is_empty(), |d| {
+                                    d.child(div().whitespace_nowrap().child(before_caret))
+                                })
+                                .child(
+                                    div()
+                                        .id("conditional-format-rule-caret")
+                                        .debug_selector(|| "conditional-format-rule-caret".into())
+                                        .w(px(1.0))
+                                        .h(px(18.0))
+                                        .flex_shrink_0()
+                                        .bg(accent),
+                                )
+                                .when(!after_caret.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "conditional-format-rule-after".into())
+                                            .whitespace_nowrap()
+                                            .child(after_caret),
+                                    )
+                                }),
                         )
-                        .child(div().w(px(1.0)).h(px(18.0)).flex_shrink_0().bg(accent))
                         .when(empty, |d| {
                             d.child(
                                 div()

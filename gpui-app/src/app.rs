@@ -822,6 +822,8 @@ pub struct Spreadsheet {
 
     // Add conditional format state
     pub cf_input: String,                          // Typed rule: "=PRED -> STYLE"
+    pub cf_input_cursor: usize,                    // Caret byte offset in cf_input (0..=len)
+    pub cf_input_scroll_x: std::cell::Cell<f32>,   // Horizontal scroll offset (px) to keep caret visible
     pub cf_input_error: Option<String>,            // Parse error shown in dialog
     pub cf_target: Vec<visigrid_engine::validation::CellRange>,  // Selection when opened
     pub(crate) cf_draft: Option<crate::cond_format_ui::plan::Draft>, // Private, uncommitted preview
@@ -1511,6 +1513,8 @@ impl Spreadsheet {
             rename_affected_cells: Vec::new(),
             rename_validation_error: None,
             cf_input: String::new(),
+            cf_input_cursor: 0,
+            cf_input_scroll_x: std::cell::Cell::new(0.0),
             cf_input_error: None,
             cf_target: Vec::new(),
             cf_draft: None,

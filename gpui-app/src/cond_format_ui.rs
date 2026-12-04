@@ -265,6 +265,8 @@ impl Spreadsheet {
             None,
         ));
         self.cf_input.clear();
+        self.cf_input_cursor = 0;
+        self.cf_input_scroll_x.set(0.0);
         self.cf_input_error = None;
         self.cf_preview_matches = None;
         self.mode = Mode::AddCondFormat;
@@ -279,20 +281,64 @@ impl Spreadsheet {
         self.cf_preview_matches = None;
         self.mode = Mode::Navigation;
         self.cf_input.clear();
+        self.cf_input_cursor = 0;
+        self.cf_input_scroll_x.set(0.0);
         self.cf_input_error = None;
         cx.notify();
     }
 
+    pub(crate) fn cf_input_cursor_clamped(&self) -> usize {
+        let mut idx = self.cf_input_cursor.min(self.cf_input.len());
+        while idx > 0 && !self.cf_input.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
     pub fn cf_input_insert_char(&mut self, c: char, cx: &mut Context<Self>) {
-        self.cf_input.push(c);
+        let byte_idx = self.cf_input_cursor_clamped();
+        self.cf_input.insert(byte_idx, c);
+        self.cf_input_cursor = byte_idx + c.len_utf8();
         self.update_cf_preview(cx);
         cx.notify();
     }
 
     pub fn cf_input_backspace(&mut self, cx: &mut Context<Self>) {
-        self.cf_input.pop();
-        self.update_cf_preview(cx);
-        cx.notify();
+        let cursor = self.cf_input_cursor_clamped();
+        if cursor > 0 {
+            let prev = self.cf_input[..cursor]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+            self.cf_input.remove(prev);
+            self.cf_input_cursor = prev;
+            self.update_cf_preview(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn cf_input_cursor_left(&mut self, cx: &mut Context<Self>) {
+        let cursor = self.cf_input_cursor_clamped();
+        if cursor > 0 {
+            self.cf_input_cursor = self.cf_input[..cursor]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+            cx.notify();
+        }
+    }
+
+    pub fn cf_input_cursor_right(&mut self, cx: &mut Context<Self>) {
+        let cursor = self.cf_input_cursor_clamped();
+        if cursor < self.cf_input.len() {
+            let next = cursor
+                + self.cf_input[cursor..]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+            self.cf_input_cursor = next;
+            cx.notify();
+        }
     }
 
     /// Draft rules are visible only to rendering; saves and session readers see
@@ -584,6 +630,8 @@ impl Spreadsheet {
         let anchor = (first.start_row, first.start_col);
         self.cf_target = rule.ranges.clone();
         self.cf_input = format!("{} -> {}", rule.predicate, style_to_text(&rule.style));
+        self.cf_input_cursor = self.cf_input.len();
+        self.cf_input_scroll_x.set(0.0);
         self.cf_draft = Some(plan::Draft::new(
             self.wb(cx),
             self.sheet_index(cx),
@@ -595,6 +643,14 @@ impl Spreadsheet {
         self.update_cf_preview(cx);
         cx.notify();
     }
+}
+
+pub(crate) fn split_rule_input_at_caret(input: &str, cursor: usize) -> (&str, &str) {
+    let mut idx = cursor.min(input.len());
+    while idx > 0 && !input.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    input.split_at(idx)
 }
 
 pub(crate) fn format_range_label(ranges: &[CellRange]) -> String {

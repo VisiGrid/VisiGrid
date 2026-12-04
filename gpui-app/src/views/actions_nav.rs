@@ -193,6 +193,11 @@ pub(crate) fn bind(
             if matches!(this.mode, Mode::ThemePicker | Mode::FontPicker | Mode::Shortcuts) {
                 return;  // No horizontal navigation in vertical lists
             }
+            // Add Conditional Format rule field: move caret left
+            if this.mode == Mode::AddCondFormat {
+                this.cf_input_cursor_left(cx);
+                return;
+            }
             // Text input modals: move cursor left in the input field
             if matches!(this.mode, Mode::Command | Mode::GoTo | Mode::PasswordPrompt | Mode::Find |
                 Mode::RenameSymbol | Mode::CreateNamedRange | Mode::EditDescription |
@@ -255,6 +260,11 @@ pub(crate) fn bind(
             // List-only modals (no text input): arrows are no-op for left/right
             if matches!(this.mode, Mode::ThemePicker | Mode::FontPicker | Mode::Shortcuts) {
                 return;  // No horizontal navigation in vertical lists
+            }
+            // Add Conditional Format rule field: move caret right
+            if this.mode == Mode::AddCondFormat {
+                this.cf_input_cursor_right(cx);
+                return;
             }
             // Text input modals: move cursor right in the input field
             if matches!(this.mode, Mode::Command | Mode::GoTo | Mode::PasswordPrompt | Mode::Find |

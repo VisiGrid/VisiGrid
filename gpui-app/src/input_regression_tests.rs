@@ -1412,3 +1412,258 @@ fn switching_sheets_keeps_each_sheets_scroll_and_selection(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+/// #173: Add Conditional Format rule field supports Left/Right caret movement,
+/// mid-string insertion/backspace with multibyte characters, rendered caret
+/// positioning, existing-rule cursor initialization, and Enter/Escape handling.
+#[gpui::test]
+fn cond_format_rule_input_moves_caret_and_edits_at_position(cx: &mut TestAppContext) {
+    use gpui::{KeyDownEvent, Keystroke, Modifiers, VisualTestContext};
+
+    let view = setup(cx);
+    let mut vcx = VisualTestContext::from_window(view.into(), cx);
+    let vcx = &mut vcx;
+
+    let type_text = |vcx: &mut VisualTestContext, text: &str| {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            let key = if ch == ' ' { "space".to_string() } else { s.clone() };
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key,
+                    key_char: Some(s),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            });
+        }
+    };
+
+    view.update(vcx, |app, window, cx| {
+        window.focus(&app.focus_handle, cx);
+        app.show_add_cond_format(cx);
+    })
+    .unwrap();
+    vcx.run_until_parked();
+
+    // Concrete case from #173: type "=A1>0 -> bold", Left x4, type "é", Right x1, Backspace
+    type_text(vcx, "=A1>0 -> bold");
+    vcx.run_until_parked();
+    let caret_at_end_x = vcx
+        .debug_bounds("conditional-format-rule-caret")
+        .expect("caret rendered at end")
+        .origin
+        .x;
+    assert!(
+        vcx.debug_bounds("conditional-format-rule-after").is_none(),
+        "no trailing text when caret is at end"
+    );
+
+    vcx.simulate_keystrokes("left left left left");
+    vcx.run_until_parked();
+    let caret_before_bold_x = vcx
+        .debug_bounds("conditional-format-rule-caret")
+        .expect("caret rendered before bold")
+        .origin
+        .x;
+    assert!(
+        caret_before_bold_x < caret_at_end_x,
+        "rendered caret must move left ({caret_before_bold_x:?} < {caret_at_end_x:?})"
+    );
+    let after_bounds = vcx
+        .debug_bounds("conditional-format-rule-after")
+        .expect("trailing text rendered after caret");
+    assert!(
+        after_bounds.origin.x >= caret_before_bold_x,
+        "trailing text must render to the right of the caret"
+    );
+
+    type_text(vcx, "é");
+    vcx.simulate_keystrokes("right backspace");
+    vcx.run_until_parked();
+
+    view.read_with(vcx, |app, _| {
+        assert_eq!(app.cf_input, "=A1>0 -> éold");
+        assert_eq!(app.cf_input_cursor, "=A1>0 -> é".len());
+        assert_eq!(
+            crate::cond_format_ui::split_rule_input_at_caret(
+                &app.cf_input,
+                app.cf_input_cursor
+            ),
+            ("=A1>0 -> é", "old")
+        );
+    })
+    .unwrap();
+    let caret_after_e_acute_x = vcx
+        .debug_bounds("conditional-format-rule-caret")
+        .expect("caret rendered after é")
+        .origin
+        .x;
+    // Move right past "old" (plus extra Right at end to verify safe clamping)
+    vcx.simulate_keystrokes("right right right right");
+    vcx.run_until_parked();
+    let caret_at_new_end_x = vcx
+        .debug_bounds("conditional-format-rule-caret")
+        .expect("caret rendered at new end")
+        .origin
+        .x;
+    assert!(
+        caret_after_e_acute_x < caret_at_new_end_x,
+        "rendered caret must sit inside the string before 'old' ({caret_after_e_acute_x:?} < {caret_at_new_end_x:?})"
+    );
+    view.read_with(vcx, |app, _| {
+        assert_eq!(app.cf_input_cursor, app.cf_input.len());
+    })
+    .unwrap();
+
+    // Move past the start of the string and press Backspace at index 0 (safe no-op)
+    for _ in 0..20 {
+        vcx.simulate_keystrokes("left");
+    }
+    vcx.simulate_keystrokes("backspace");
+    view.read_with(vcx, |app, _| {
+        assert_eq!(app.cf_input, "=A1>0 -> éold");
+        assert_eq!(app.cf_input_cursor, 0);
+    })
+    .unwrap();
+
+    // Escape cancels without adding a rule
+    vcx.simulate_keystrokes("escape");
+    view.read_with(vcx, |app, cx| {
+        assert_eq!(app.mode, crate::mode::Mode::Navigation);
+        assert!(app.sheet(cx).cond_formats.is_empty());
+    })
+    .unwrap();
+
+    // Enter confirms a valid rule, and reopening it for editing starts caret at end
+    view.update(vcx, |app, _, cx| app.show_add_cond_format(cx))
+        .unwrap();
+    type_text(vcx, "=A1>0 -> bold");
+    vcx.simulate_keystrokes("enter");
+    let rule_id = view
+        .read_with(vcx, |app, cx| {
+            assert_eq!(app.mode, crate::mode::Mode::Navigation);
+            assert_eq!(app.sheet(cx).cond_formats.len(), 1);
+            app.sheet(cx).cond_formats.iter().next().unwrap().id
+        })
+        .unwrap();
+
+    view.update(vcx, |app, _, cx| app.edit_cf_rule(rule_id, cx))
+        .unwrap();
+    view.read_with(vcx, |app, _| {
+        assert_eq!(app.mode, crate::mode::Mode::AddCondFormat);
+        assert_eq!(app.cf_input_cursor, app.cf_input.len());
+    })
+    .unwrap();
+}
+
+/// #173: When a conditional-format rule is much wider than the input box,
+/// the rendered caret must remain inside the visible input bounds at the end,
+/// after moving Left across the viewport to edit near the start, and after
+/// moving Right back across the viewport.
+#[gpui::test]
+fn cond_format_rule_input_keeps_caret_visible_for_wide_rule(cx: &mut TestAppContext) {
+    use gpui::{KeyDownEvent, Keystroke, Modifiers, VisualTestContext};
+
+    let view = setup(cx);
+    let mut vcx = VisualTestContext::from_window(view.into(), cx);
+    let vcx = &mut vcx;
+
+    let type_text = |vcx: &mut VisualTestContext, text: &str| {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            let key = if ch == ' ' { "space".to_string() } else { s.clone() };
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key,
+                    key_char: Some(s),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            });
+        }
+    };
+
+    let assert_caret_inside_input = |vcx: &mut VisualTestContext, label: &str| {
+        vcx.run_until_parked();
+        let input = vcx
+            .debug_bounds("conditional-format-rule-input")
+            .expect("input bounds");
+        let caret = vcx
+            .debug_bounds("conditional-format-rule-caret")
+            .expect("caret bounds");
+        assert!(
+            caret.left() >= input.left() && caret.right() <= input.right(),
+            "{label}: caret {caret:?} must lie within input {input:?}"
+        );
+        (input, caret)
+    };
+
+    // ~130-char rule (>2x wider than the ~488px monospace input box).
+    let long_predicate =
+        "=AND(A1>100, B1>200, C1>300, D1>400, E1>500, F1>600, G1>700, H1>800, I1>900, J1>1000)";
+    let long_rule = format!("{long_predicate} -> bold, fg=#B71C1C, bg=#FDE2E2");
+
+    // Create the rule and reopen it for editing so the caret starts at the end.
+    view.update(vcx, |app, window, cx| {
+        window.focus(&app.focus_handle, cx);
+        app.show_add_cond_format(cx);
+    })
+    .unwrap();
+    type_text(vcx, &long_rule);
+    vcx.simulate_keystrokes("enter");
+    let rule_id = view
+        .read_with(vcx, |app, cx| {
+            assert_eq!(app.mode, crate::mode::Mode::Navigation);
+            app.sheet(cx).cond_formats.iter().next().unwrap().id
+        })
+        .unwrap();
+
+    view.update(vcx, |app, _, cx| app.edit_cf_rule(rule_id, cx))
+        .unwrap();
+    let initial_text = view
+        .read_with(vcx, |app, _| {
+            assert_eq!(app.mode, crate::mode::Mode::AddCondFormat);
+            assert_eq!(app.cf_input_cursor, app.cf_input.len());
+            app.cf_input.clone()
+        })
+        .unwrap();
+    let char_len = initial_text.chars().count();
+    assert!(char_len > 110, "expected wide rule, got {char_len} chars");
+
+    // 1. Caret at end of wide rule must be inside visible input bounds.
+    assert_caret_inside_input(vcx, "open at end");
+
+    // 2. Move Left across the entire viewport to just after "=AND(A1>".
+    let target_prefix = "=AND(A1>";
+    let steps_left = char_len - target_prefix.chars().count();
+    for _ in 0..steps_left {
+        vcx.simulate_keystrokes("left");
+    }
+    assert_caret_inside_input(vcx, "after crossing viewport left");
+
+    // Edit there: insert '9' and delete the '1' right after? Or insert '9' then backspace.
+    // Let's change "100" -> "900": Right x1 (past '1'), Backspace (removes '1'), type '9'.
+    vcx.simulate_keystrokes("right backspace");
+    type_text(vcx, "9");
+    let expected_after_edit = initial_text.replacen("A1>100", "A1>900", 1);
+    view.read_with(vcx, |app, _| {
+        assert_eq!(app.cf_input, expected_after_edit);
+        assert_eq!(app.cf_input_cursor, "=AND(A1>9".len());
+    })
+    .unwrap();
+    assert_caret_inside_input(vcx, "after editing near start");
+
+    // 3. Move Right back across the viewport to the end: caret must stay visible.
+    let steps_right = expected_after_edit.chars().count() - "=AND(A1>9".chars().count();
+    for _ in 0..steps_right {
+        vcx.simulate_keystrokes("right");
+    }
+    view.read_with(vcx, |app, _| {
+        assert_eq!(app.cf_input_cursor, app.cf_input.len());
+    })
+    .unwrap();
+    assert_caret_inside_input(vcx, "after crossing viewport right back to end");
+}
