@@ -267,6 +267,8 @@ impl Spreadsheet {
         self.cf_input.clear();
         self.cf_input_cursor = 0;
         self.cf_input_scroll_x.set(0.0);
+        self.cf_style = None;
+        self.cf_color_popover = None;
         self.cf_input_error = None;
         self.cf_preview_matches = None;
         self.mode = Mode::AddCondFormat;
@@ -283,8 +285,79 @@ impl Spreadsheet {
         self.cf_input.clear();
         self.cf_input_cursor = 0;
         self.cf_input_scroll_x.set(0.0);
+        self.cf_style = None;
+        self.cf_color_popover = None;
         self.cf_input_error = None;
         cx.notify();
+    }
+
+    pub fn cf_toggle_color_popover(
+        &mut self,
+        target: crate::color_palette::ColorTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cf_color_popover == Some(target) {
+            self.cf_color_popover = None;
+        } else {
+            self.cf_color_popover = Some(target);
+        }
+        cx.notify();
+    }
+
+    fn mutate_cf_style(
+        &mut self,
+        cx: &mut Context<Self>,
+        mutate: impl FnOnce(&mut CellFormatOverride),
+    ) {
+        let mut ov = effective_cf_override(self.cf_style.as_ref());
+        mutate(&mut ov);
+        self.cf_style = if ov == CellFormatOverride::default() {
+            None
+        } else {
+            Some(CondStyle::Inline(ov))
+        };
+        // Keep any explicit `-> style` suffix in cf_input synchronized so the
+        // text field and Format controls never disagree.
+        if let Some((pred_part, _)) = self.cf_input.rsplit_once("->") {
+            let pred_trimmed = pred_part.trim_end();
+            self.cf_input = match &self.cf_style {
+                Some(style) => format!("{pred_trimmed} -> {}", style_to_text(style)),
+                None => pred_trimmed.to_string(),
+            };
+            self.cf_input_cursor = self.cf_input_cursor_clamped();
+        }
+        self.update_cf_preview(cx);
+        cx.notify();
+    }
+
+    pub fn cf_toggle_bold(&mut self, cx: &mut Context<Self>) {
+        self.mutate_cf_style(cx, |ov| {
+            ov.bold = if ov.bold == Some(true) {
+                None
+            } else {
+                Some(true)
+            };
+        });
+    }
+
+    pub fn cf_set_text_color(&mut self, color: Option<[u8; 4]>, cx: &mut Context<Self>) {
+        if let Some(rgba) = color {
+            self.ui.color_picker.push_recent(rgba);
+        }
+        self.cf_color_popover = None;
+        self.mutate_cf_style(cx, |ov| {
+            ov.font_color = color.map(Some);
+        });
+    }
+
+    pub fn cf_set_fill_color(&mut self, color: Option<[u8; 4]>, cx: &mut Context<Self>) {
+        if let Some(rgba) = color {
+            self.ui.color_picker.push_recent(rgba);
+        }
+        self.cf_color_popover = None;
+        self.mutate_cf_style(cx, |ov| {
+            ov.background_color = color.map(Some);
+        });
     }
 
     pub(crate) fn cf_input_cursor_clamped(&self) -> usize {
@@ -350,6 +423,7 @@ impl Spreadsheet {
         self.cf_preview_matches = None;
         self.cf_input_error = None;
         self.bump_cf_rules_rev();
+        let mut parsed_style_sync: Option<CondStyle> = None;
         let result = (|| {
             let draft = self
                 .cf_draft
@@ -357,14 +431,21 @@ impl Spreadsheet {
                 .ok_or("Reopen the conditional-format editor.")?;
             let index = draft.validate(self.wb(cx))?;
             let sheet = self.wb(cx).sheet(index).unwrap();
-            let (predicate, style) =
-                parse_rule_input(&self.cf_input, &|r, c| sheet.get_format(r, c))?;
+            let (predicate, style, synced) = resolve_cf_draft_input(
+                &self.cf_input,
+                self.cf_style.as_ref(),
+                &|r, c| sheet.get_format(r, c),
+            )?;
+            parsed_style_sync = synced;
             let store = draft.build(&predicate, style)?;
             for rule in store.iter() {
                 plan::validate_rule(sheet, rule)?;
             }
             Ok::<_, String>(store)
         })();
+        if let Some(style) = parsed_style_sync {
+            self.cf_style = Some(style);
+        }
         match result {
             Ok(store) => {
                 let draft = self.cf_draft.as_ref().unwrap();
@@ -632,6 +713,8 @@ impl Spreadsheet {
         self.cf_input = format!("{} -> {}", rule.predicate, style_to_text(&rule.style));
         self.cf_input_cursor = self.cf_input.len();
         self.cf_input_scroll_x.set(0.0);
+        self.cf_style = Some(rule.style.clone());
+        self.cf_color_popover = None;
         self.cf_draft = Some(plan::Draft::new(
             self.wb(cx),
             self.sheet_index(cx),
@@ -643,6 +726,69 @@ impl Spreadsheet {
         self.update_cf_preview(cx);
         cx.notify();
     }
+}
+
+/// Resolve the effective visual override for Format controls and preview.
+/// Presets (`Named`) resolve to their canonical appearance; `Like` uses its
+/// stored snapshot; `Inline` uses its explicit overrides directly.
+pub(crate) fn effective_cf_override(style: Option<&CondStyle>) -> CellFormatOverride {
+    match style {
+        None => CellFormatOverride::default(),
+        Some(CondStyle::Named(s)) => s.resolved(),
+        Some(CondStyle::Inline(ov)) => ov.clone(),
+        Some(CondStyle::Like { snapshot, .. }) => snapshot.clone(),
+    }
+}
+
+/// Resolve `(predicate, style, synced_style)` from the single dialog draft.
+///
+/// - When `input` contains `->`, the typed style is authoritative. If the typed
+///   style text matches `style_to_text(current_style)`, `current_style` is kept
+///   intact (preserving `Named` presets, `Like` snapshots, and unserialized
+///   `Inline` properties such as borders). Otherwise the typed style is parsed
+///   and returned in `synced_style` so controls stay in sync.
+/// - When `input` has no `->`, `input` is parsed as a predicate formula and
+///   paired with `current_style` chosen via the Format controls.
+pub(crate) fn resolve_cf_draft_input(
+    input: &str,
+    current_style: Option<&CondStyle>,
+    template_lookup: &dyn Fn(usize, usize) -> CellFormat,
+) -> Result<(String, CondStyle, Option<CondStyle>), String> {
+    let trimmed = input.trim();
+    if let Some((pred_raw, style_raw)) = trimmed.rsplit_once("->") {
+        let pred = pred_raw.trim();
+        if pred.is_empty() {
+            return Err("Missing predicate before '->'".into());
+        }
+        let pred = if pred.starts_with('=') {
+            pred.to_string()
+        } else {
+            format!("={pred}")
+        };
+        visigrid_engine::formula::parser::parse(&pred)
+            .map_err(|e| format!("Predicate error: {e}"))?;
+        if let Some(existing) = current_style {
+            if style_raw.trim() == style_to_text(existing) {
+                return Ok((pred, existing.clone(), None));
+            }
+        }
+        let parsed = parse_style(style_raw, template_lookup)?;
+        return Ok((pred, parsed.clone(), Some(parsed)));
+    }
+    if trimmed.is_empty() {
+        return Err("Enter a formula and choose a format (or add '-> style').".into());
+    }
+    let pred = if trimmed.starts_with('=') {
+        trimmed.to_string()
+    } else {
+        format!("={trimmed}")
+    };
+    visigrid_engine::formula::parser::parse(&pred)
+        .map_err(|e| format!("Predicate error: {e}"))?;
+    let style = current_style
+        .cloned()
+        .ok_or_else(|| "Choose a format below or add '-> style' (e.g. =A1>100 -> warning)".to_string())?;
+    Ok((pred, style, None))
 }
 
 pub(crate) fn split_rule_input_at_caret(input: &str, cursor: usize) -> (&str, &str) {
