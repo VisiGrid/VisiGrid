@@ -73,6 +73,8 @@ pub struct Host {
     /// The bands of the last `snapshot`, by key, until the next one: the
     /// sequencer fetches each with `band` (one per line, never one huge line).
     bands: std::collections::HashMap<String, Vec<u8>>,
+    /// Number of submit-time checksum computations actually invoked.
+    submit_checksum_calls: u64,
 }
 
 impl Default for Host {
@@ -94,11 +96,17 @@ impl Host {
             poisoned: false,
             clock: Clock::default(),
             bands: std::collections::HashMap::new(),
+            submit_checksum_calls: 0,
         }
     }
 
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// Number of submit-time checksum computations actually invoked.
+    pub fn submit_checksum_calls(&self) -> u64 {
+        self.submit_checksum_calls
     }
 
     pub fn workbook(&self) -> Option<&Workbook> {
@@ -293,6 +301,11 @@ impl Host {
         if !reasons.is_empty() {
             ops = kept;
         }
+        let want_checksum = match req.get("checksum") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("checksum must be a boolean".into()),
+        };
         let wb = self.wb_mut()?;
         // Advance volatile results only once this envelope is accepted. A
         // refused operation must not change the committed calculation state.
@@ -301,11 +314,17 @@ impl Host {
         }
         apply_ops(wb, &ops);
         self.seq += 1;
+        let sum = if want_checksum {
+            self.submit_checksum_calls += 1;
+            collab_checksum(self.wb()?)
+        } else {
+            String::new()
+        };
         Ok(fields(json!({
             "result": "op",
             "op": ops_to_json(&ops),
             "seq": self.seq,
-            "checksum": collab_checksum(self.wb()?),
+            "checksum": sum,
         })))
     }
 
