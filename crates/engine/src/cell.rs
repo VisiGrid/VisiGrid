@@ -986,37 +986,65 @@ fn split_format_parts(section: &str) -> (&str, &str, &str) {
     }
 }
 
-/// Format an absolute value with optional thousands grouping.
-/// Works from the numeric value directly (no string parsing).
-/// Decimals clamped to 0..=10 as a safety net against overflow.
 /// Whether a formatted value is zero: no digit other than 0 in it.
 fn shows_zero(formatted: &str) -> bool {
     !formatted.bytes().any(|b| (b'1'..=b'9').contains(&b))
 }
 
+fn group_integer_digits(raw: &str) -> String {
+    let mut result = String::with_capacity(raw.len() + raw.len() / 3);
+    for (i, ch) in raw.chars().enumerate() {
+        if i > 0 && (raw.len() - i).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(ch);
+    }
+    result
+}
+
+/// Format an absolute value with optional thousands grouping.
+/// Decimals clamped to 0..=10.
 fn format_grouped(abs: f64, decimals: u8, thousands: bool) -> String {
-    let decimals = decimals.min(10) as u32;
-    let scale = 10_i64.pow(decimals);
-    let scaled = (abs * scale as f64).round();
-    if !scaled.is_finite() {
+    if !abs.is_finite() {
         return abs.to_string();
     }
-    let scaled = scaled as i64;
-    let int_part = scaled / scale;
-    let frac_part = (scaled % scale).abs();
+    let abs = abs.abs();
+    let decimals = decimals.min(10) as u32;
+
+    // Above 2^52, every finite f64 is already an exact integer (ULP >= 1.0),
+    // so rounding is a no-op and fractional digits are always zeros.
+    // `f64::to_string` produces plain decimal digits across the full finite
+    // f64 range without scientific notation or integer-cast saturation.
+    const EXACT_INTEGER_THRESHOLD: f64 = 4_503_599_627_370_496.0; // 2^52
+    let (int_raw, frac_part) = if abs >= EXACT_INTEGER_THRESHOLD {
+        (abs.to_string(), 0)
+    } else {
+        let scale = 10_u64.pow(decimals);
+        let scaled = (abs * scale as f64).round();
+        // Keep the existing scaled-then-rounded path while `scaled` stays
+        // within f64's exact integer range (<= 2^53), preserving rounding for
+        // ordinary values. When scaling would lose precision or overflow i64
+        // (e.g. 1e9 at 10 decimals), split integer and fractional parts first.
+        const MAX_EXACT_SCALED: f64 = 9_007_199_254_740_992.0; // 2^53
+        let (int_part, frac_part) = if scaled <= MAX_EXACT_SCALED {
+            let scaled = scaled as u64;
+            (scaled / scale, scaled % scale)
+        } else {
+            let mut int_part = abs.trunc() as u64;
+            let mut frac_part = (abs.fract() * scale as f64).round() as u64;
+            if frac_part >= scale {
+                int_part += 1;
+                frac_part -= scale;
+            }
+            (int_part, frac_part)
+        };
+        (int_part.to_string(), frac_part)
+    };
 
     let int_str = if thousands {
-        let raw = int_part.to_string();
-        let mut result = String::with_capacity(raw.len() + raw.len() / 3);
-        for (i, ch) in raw.chars().rev().enumerate() {
-            if i > 0 && i % 3 == 0 {
-                result.push(',');
-            }
-            result.push(ch);
-        }
-        result.chars().rev().collect()
+        group_integer_digits(&int_raw)
     } else {
-        int_part.to_string()
+        int_raw
     };
 
     if decimals == 0 {
@@ -2583,6 +2611,135 @@ mod tests {
         };
         assert_eq!(CellValue::format_number(-1234.56, &fmt), "($1,234.56)");
         assert_eq!(CellValue::format_number(1234.56, &fmt), "$1,234.56");
+    }
+
+    #[test]
+    fn test_large_finite_1e20_two_decimals() {
+        let fmt_2 = NumberFormat::number(2);
+        assert_eq!(
+            CellValue::format_number(1e20, &fmt_2),
+            "100,000,000,000,000,000,000.00"
+        );
+
+        let mut sheet = crate::sheet::Sheet::new(crate::sheet::SheetId(1), 10, 10);
+        sheet.set_value(0, 0, "1e20");
+        sheet.set_format(0, 0, CellFormat { number_format: fmt_2, ..Default::default() });
+        assert_eq!(sheet.get_cell(0, 0).value.as_number(), 1e20);
+        assert_eq!(sheet.get_formatted_display(0, 0), "100,000,000,000,000,000,000.00");
+    }
+
+    #[test]
+    fn test_large_finite_1e9_ten_decimals() {
+        let fmt_10 = NumberFormat::number(10);
+        assert_eq!(
+            CellValue::format_number(1_000_000_000.0, &fmt_10),
+            "1,000,000,000.0000000000"
+        );
+
+        let mut sheet = crate::sheet::Sheet::new(crate::sheet::SheetId(1), 10, 10);
+        sheet.set_value(0, 0, "1000000000");
+        sheet.set_format(0, 0, CellFormat { number_format: fmt_10, ..Default::default() });
+        assert_eq!(sheet.get_cell(0, 0).value.as_number(), 1_000_000_000.0);
+        assert_eq!(sheet.get_formatted_display(0, 0), "1,000,000,000.0000000000");
+    }
+
+    #[test]
+    fn test_large_finite_currency_and_ungrouped() {
+        // Negative Currency with grouping and parens / minus / custom symbol
+        let usd_parens = NumberFormat::currency(2);
+        assert_eq!(
+            CellValue::format_number(-1e20, &usd_parens),
+            "($100,000,000,000,000,000,000.00)"
+        );
+
+        let eur_minus = NumberFormat::Currency {
+            decimals: 2,
+            thousands: true,
+            negative: NegativeStyle::Minus,
+            symbol: Some("EUR ".to_string()),
+        };
+        assert_eq!(
+            CellValue::format_number(-1e20, &eur_minus),
+            "-EUR 100,000,000,000,000,000,000.00"
+        );
+
+        let red_currency = NumberFormat::Currency {
+            decimals: 10,
+            thousands: true,
+            negative: NegativeStyle::RedParens,
+            symbol: None,
+        };
+        assert_eq!(
+            CellValue::format_number(-1_000_000_000.0, &red_currency),
+            "($1,000,000,000.0000000000)"
+        );
+        assert!(red_currency.should_render_red(-1_000_000_000.0));
+
+        // Grouping disabled
+        assert_eq!(
+            CellValue::format_number(1e20, &NumberFormat::number_compat(2)),
+            "100000000000000000000.00"
+        );
+        assert_eq!(
+            CellValue::format_number(1_000_000_000.0, &NumberFormat::number_compat(10)),
+            "1000000000.0000000000"
+        );
+        assert_eq!(
+            CellValue::format_number(-1e20, &NumberFormat::currency_compat(2)),
+            "-$100000000000000000000.00"
+        );
+    }
+
+    #[test]
+    fn test_large_finite_beyond_u128_and_scale_overflow() {
+        // 1e40 exceeds u128::MAX (~3.4e38), catching any fixed-width integer cast fix
+        assert_eq!(
+            CellValue::format_number(1e40, &NumberFormat::number(2)),
+            "10,000,000,000,000,000,000,000,000,000,000,000,000,000.00"
+        );
+        assert_eq!(
+            CellValue::format_number(1e40, &NumberFormat::number_compat(0)),
+            "10000000000000000000000000000000000000000"
+        );
+        // 1e300 with 10 decimals would overflow f64 if scaled by 1e10
+        let expected_1e300 = format!("1{}.0000000000", ",000".repeat(100));
+        assert_eq!(
+            CellValue::format_number(1e300, &NumberFormat::number(10)),
+            expected_1e300
+        );
+        // f64::MAX renders with valid grouping and trailing zeros instead of overflowing
+        let max_formatted = CellValue::format_number(f64::MAX, &NumberFormat::number(2));
+        assert!(max_formatted.starts_with("179,769,313,486,231,570,"));
+        assert!(max_formatted.ends_with(".00"));
+        assert_eq!(max_formatted.replace(',', ""), format!("{}.00", f64::MAX));
+        // Fractional precision preserved when abs < 2^52 but abs * 10^decimals > 2^53
+        assert_eq!(
+            CellValue::format_number(1_000_000_000.5, &NumberFormat::number(10)),
+            "1,000,000,000.5000000000"
+        );
+        assert_eq!(
+            CellValue::format_number(999_999_999_999_999.875, &NumberFormat::number(2)),
+            "999,999,999,999,999.88"
+        );
+        // Carry from fractional rounding into integer part in the split path
+        let near_trillion = 1_000_000_000_000.0 - 2.0_f64.powi(-15);
+        assert_eq!(
+            CellValue::format_number(near_trillion, &NumberFormat::number(4)),
+            "1,000,000,000,000.0000"
+        );
+    }
+
+    #[test]
+    fn test_ordinary_rounding_and_trailing_zeros_preserved() {
+        assert_eq!(CellValue::format_number(0.5, &NumberFormat::number(0)), "1");
+        assert_eq!(CellValue::format_number(-0.5, &NumberFormat::number(0)), "-1");
+        assert_eq!(CellValue::format_number(2.5, &NumberFormat::number(0)), "3");
+        assert_eq!(CellValue::format_number(-2.5, &NumberFormat::number(0)), "-3");
+        assert_eq!(CellValue::format_number(1.15, &NumberFormat::number(1)), "1.2");
+        assert_eq!(CellValue::format_number(999.999, &NumberFormat::number(2)), "1,000.00");
+        assert_eq!(CellValue::format_number(0.0, &NumberFormat::number(10)), "0.0000000000");
+        assert_eq!(CellValue::format_number(-0.004, &NumberFormat::number(2)), "0.00");
+        assert_eq!(CellValue::format_number(-0.005, &NumberFormat::number(2)), "-0.01");
     }
 
     // ======== Percent input parsing tests ========
