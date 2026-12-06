@@ -1013,11 +1013,12 @@ fn format_grouped(abs: f64, decimals: u8, thousands: bool) -> String {
 
     // Above 2^52, every finite f64 is already an exact integer (ULP >= 1.0),
     // so rounding is a no-op and fractional digits are always zeros.
-    // `f64::to_string` produces plain decimal digits across the full finite
-    // f64 range without scientific notation or integer-cast saturation.
+    // Fixed precision zero produces the exact integer decimal digits across
+    // the full finite f64 range without shortest-round-trip rounding,
+    // scientific notation, or integer-cast saturation.
     const EXACT_INTEGER_THRESHOLD: f64 = 4_503_599_627_370_496.0; // 2^52
     let (int_raw, frac_part) = if abs >= EXACT_INTEGER_THRESHOLD {
-        (abs.to_string(), 0)
+        (format!("{abs:.0}"), 0)
     } else {
         let scale = 10_u64.pow(decimals);
         let scaled = (abs * scale as f64).round();
@@ -2691,27 +2692,54 @@ mod tests {
     }
 
     #[test]
-    fn test_large_finite_beyond_u128_and_scale_overflow() {
-        // 1e40 exceeds u128::MAX (~3.4e38), catching any fixed-width integer cast fix
+    fn test_large_finite_exact_power_of_two_2_pow_63() {
+        // 2^63 is exact in f64 (9,223,372,036,854,775,808), whereas shortest
+        // round-trip Display rounds it to 9223372036854776000.
+        let pow63 = 2.0_f64.powi(63);
+        let fmt_2 = NumberFormat::number(2);
+
         assert_eq!(
-            CellValue::format_number(1e40, &NumberFormat::number(2)),
-            "10,000,000,000,000,000,000,000,000,000,000,000,000,000.00"
+            CellValue::format_number(pow63, &fmt_2),
+            "9,223,372,036,854,775,808.00"
         );
         assert_eq!(
-            CellValue::format_number(1e40, &NumberFormat::number_compat(0)),
-            "10000000000000000000000000000000000000000"
+            CellValue::format_number(pow63, &NumberFormat::number_compat(0)),
+            "9223372036854775808"
+        );
+
+        let mut sheet = crate::sheet::Sheet::new(crate::sheet::SheetId(1), 10, 10);
+        sheet.set_value(0, 0, "9223372036854775808");
+        sheet.set_format(0, 0, CellFormat { number_format: fmt_2, ..Default::default() });
+        assert_eq!(sheet.get_cell(0, 0).value.as_number(), pow63);
+        assert_eq!(sheet.get_formatted_display(0, 0), "9,223,372,036,854,775,808.00");
+    }
+
+    #[test]
+    fn test_large_finite_beyond_u128_and_scale_overflow() {
+        // 2^130 is exact in f64 and exceeds u128::MAX (~3.4e38), catching any
+        // fixed-width integer cast fix without relying on shortest-round-trip digits.
+        let pow130 = 2.0_f64.powi(130);
+        assert_eq!(
+            CellValue::format_number(pow130, &NumberFormat::number(2)),
+            "1,361,129,467,683,753,853,853,498,429,727,072,845,824.00"
+        );
+        assert_eq!(
+            CellValue::format_number(pow130, &NumberFormat::number_compat(0)),
+            "1361129467683753853853498429727072845824"
         );
         // 1e300 with 10 decimals would overflow f64 if scaled by 1e10
-        let expected_1e300 = format!("1{}.0000000000", ",000".repeat(100));
-        assert_eq!(
-            CellValue::format_number(1e300, &NumberFormat::number(10)),
-            expected_1e300
-        );
-        // f64::MAX renders with valid grouping and trailing zeros instead of overflowing
+        let formatted_1e300 = CellValue::format_number(1e300, &NumberFormat::number(10));
+        let (int_1e300, frac_1e300) = formatted_1e300.split_once('.').unwrap();
+        assert_eq!(frac_1e300, "0000000000");
+        assert_eq!(int_1e300.replace(',', ""), format!("{:.0}", 1e300_f64));
+        assert!(int_1e300.split(',').skip(1).all(|g| g.len() == 3));
+        // f64::MAX renders exact integer digits with valid grouping and trailing zeros
         let max_formatted = CellValue::format_number(f64::MAX, &NumberFormat::number(2));
-        assert!(max_formatted.starts_with("179,769,313,486,231,570,"));
-        assert!(max_formatted.ends_with(".00"));
-        assert_eq!(max_formatted.replace(',', ""), format!("{}.00", f64::MAX));
+        let (int_max, frac_max) = max_formatted.split_once('.').unwrap();
+        assert_eq!(frac_max, "00");
+        assert!(int_max.starts_with("179,769,313,486,231,570,814,"));
+        assert_eq!(int_max.replace(',', ""), format!("{:.0}", f64::MAX));
+        assert!(int_max.split(',').skip(1).all(|g| g.len() == 3));
         // Fractional precision preserved when abs < 2^52 but abs * 10^decimals > 2^53
         assert_eq!(
             CellValue::format_number(1_000_000_000.5, &NumberFormat::number(10)),
