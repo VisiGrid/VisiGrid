@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.58.0
+
+- **Excel export.** Set a password when exporting a workbook to Excel, or change the password when re-exporting a protected workbook. [#207](https://github.com/VisiGrid/VisiGrid/pull/207)
+- **Conditional formatting.** Move the caret and edit anywhere in a rule, including long rules. Choose bold, text color, and fill color independently and see the combined style in the preview. [#215](https://github.com/VisiGrid/VisiGrid/pull/215) · [#216](https://github.com/VisiGrid/VisiGrid/pull/216)
+- **Sheet navigation.** Switching back to a sheet restores its scroll position. Quick Open can be remapped in `keybindings.json`. [#205](https://github.com/VisiGrid/VisiGrid/pull/205) · [#206](https://github.com/VisiGrid/VisiGrid/pull/206)
+- **Number and Currency display.** Large values retain their magnitude when formatted with decimal places. For example, one billion with ten decimal places now displays as `1,000,000,000.0000000000`. [#219](https://github.com/VisiGrid/VisiGrid/pull/219)
+- **Collaboration host.** The host can skip a workbook checksum when the server does not request one for the current edit. [#218](https://github.com/VisiGrid/VisiGrid/pull/218)
+
 ## 0.57.0
 
 ### Keyboard
