@@ -269,7 +269,7 @@ impl AISettingsDialogState {
             match self.provider {
                 AIProviderOption::None => "",
                 AIProviderOption::Local => "llama3:8b",
-                AIProviderOption::OpenAI => "gpt-4o-mini",
+                AIProviderOption::OpenAI => "gpt-6-luna",
                 AIProviderOption::Anthropic => "claude-sonnet-4-20250514",
                 AIProviderOption::Gemini => "gemini-2.0-flash",
                 AIProviderOption::Grok => "grok-3-mini-fast-beta",
@@ -512,5 +512,38 @@ impl AskAIDialogState {
     /// Check if retry is available
     pub fn can_retry(&self) -> bool {
         !self.is_loading() && !self.question.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod ai_settings_dialog_tests {
+    use super::*;
+
+    #[test]
+    fn dialog_default_model_matches_config_default() {
+        for provider in [
+            AIProviderOption::None,
+            AIProviderOption::Local,
+            AIProviderOption::OpenAI,
+            AIProviderOption::Anthropic,
+            AIProviderOption::Gemini,
+            AIProviderOption::Grok,
+        ] {
+            let state = AISettingsDialogState { provider, ..Default::default() };
+            assert_eq!(state.effective_model(), provider.to_config().default_model(), "{:?}", provider);
+        }
+    }
+
+    #[test]
+    fn dialog_openai_default_is_gpt_6_luna_and_keeps_explicit_model() {
+        let state = AISettingsDialogState { provider: AIProviderOption::OpenAI, ..Default::default() };
+        assert_eq!(state.effective_model(), "gpt-6-luna");
+
+        let state = AISettingsDialogState {
+            provider: AIProviderOption::OpenAI,
+            model: "gpt-4o-mini".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(state.effective_model(), "gpt-4o-mini");
     }
 }
