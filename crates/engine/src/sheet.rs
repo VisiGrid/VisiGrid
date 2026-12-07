@@ -1655,6 +1655,21 @@ impl Sheet {
             .unwrap_or_default()
     }
 
+    /// What the editor and formula bar show for a cell: `get_raw`, except
+    /// that a whole-day date shows as the date (`12/2/2026`, or `2026-12-02`
+    /// for ISO dates) rather than its serial, as in Excel. Committing that
+    /// text unchanged stores the same serial again.
+    pub fn get_edit_text(&self, row: usize, col: usize) -> String {
+        if let Some(cell) = self.cells.get(row, col) {
+            if let ValueRef::Number(n) = cell.value() {
+                if let Some(text) = crate::cell::date_edit_text(n, &self.get_format(row, col).number_format) {
+                    return text;
+                }
+            }
+        }
+        self.get_raw(row, col)
+    }
+
     /// Get the computed Value for a cell (typed, not formatted string).
     /// Used for Paste Values to preserve types without display formatting.
     pub fn get_computed_value(&self, row: usize, col: usize) -> Value {

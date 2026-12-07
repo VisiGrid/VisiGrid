@@ -1109,6 +1109,30 @@ impl History {
         self.record_action_with_provenance(live, action, None);
     }
 
+    /// The id the next recorded entry will get. Pass it to
+    /// `fold_into_entry_since` to attach a follow-on action to whatever a
+    /// record call pushed.
+    pub fn peek_next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Fold `action` into the entry recorded since `since` (from
+    /// `peek_next_id`), so the two undo and redo as one step. When nothing
+    /// was recorded since (the value did not change), record `action` alone.
+    pub fn fold_into_entry_since(&mut self, live: &Workbook, since: u64, action: UndoAction, description: String) {
+        match self.undo_stack.last_mut().filter(|entry| entry.id >= since) {
+            Some(last) => {
+                let placeholder = UndoAction::Group { actions: Vec::new(), description: String::new() };
+                let previous = std::mem::replace(&mut last.action, placeholder);
+                last.action = UndoAction::Group { actions: vec![previous, action], description };
+                let id = last.id;
+                self.entry_bytes.remove(&id);
+                self.enforce_byte_budget(live);
+            }
+            None => self.record_action_with_provenance(live, action, None),
+        }
+    }
+
     /// Record any action with optional Lua provenance
     pub fn record_action_with_provenance(&mut self, live: &Workbook, action: UndoAction, provenance: Option<Provenance>) {
         let id = self.next_entry_id();
