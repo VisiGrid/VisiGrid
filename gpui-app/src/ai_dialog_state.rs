@@ -519,7 +519,7 @@ impl AskAIDialogState {
 mod ai_settings_dialog_tests {
     use super::*;
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn dialog_default_model_matches_config_default() {
         for provider in [
             AIProviderOption::None,
@@ -534,7 +534,7 @@ mod ai_settings_dialog_tests {
         }
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn dialog_openai_default_is_gpt_6_luna_and_keeps_explicit_model() {
         let state = AISettingsDialogState { provider: AIProviderOption::OpenAI, ..Default::default() };
         assert_eq!(state.effective_model(), "gpt-6-luna");
