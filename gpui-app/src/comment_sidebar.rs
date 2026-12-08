@@ -106,7 +106,7 @@ pub fn render(app: &Spreadsheet, cx: &mut Context<Spreadsheet>) -> impl IntoElem
     let (results, total) = entries(app, cx);
     let has_query = !app.comment_search.read(cx).buffer.text.trim().is_empty();
     let count = results.len();
-    let (vr, selected_col) = app.view_state.selected;
+    let (vr, selected_col) = app.view_state.active_cell();
     let selected_row = app.view_to_data(vr, cx);
     let selected_sheet = app.sheet_index(cx);
     div()
@@ -124,7 +124,7 @@ pub fn render(app: &Spreadsheet, cx: &mut Context<Spreadsheet>) -> impl IntoElem
         .text_size(px(13.))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .px_4()

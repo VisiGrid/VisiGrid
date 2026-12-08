@@ -17,7 +17,7 @@ pub fn render_font_picker(app: &Spreadsheet, cx: &mut Context<Spreadsheet>) -> i
     let filtered_len = filtered.len();
 
     // Get current font for selected cell
-    let (row, col) = app.view_state.selected;
+    let (row, col) = app.view_state.active_cell();
     let current_font = if app.font_picker_for_default { Some(app.cell_font.family.clone()) } else { app.sheet(cx).get_font_family(row, col) };
     let current_font_display = current_font.clone().unwrap_or_else(|| app.cell_font.family.clone());
 
@@ -128,7 +128,7 @@ pub fn render_font_picker(app: &Spreadsheet, cx: &mut Context<Spreadsheet>) -> i
                 .overflow_hidden()
                 .py_1()
                 // Scroll wheel on the list scrolls the font list
-                .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+                .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                     let dy: f32 = event.delta.pixel_delta(px(24.0)).y.into();
                     let lines = crate::command_palette::wheel_rows(&mut this.font_picker_wheel_px, dy, 24.0) as i32;
                     if lines != 0 {

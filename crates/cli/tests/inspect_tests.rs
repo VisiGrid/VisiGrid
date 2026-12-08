@@ -1091,6 +1091,53 @@ fn import_stamp_then_verify_passes() {
 }
 
 #[test]
+fn fingerprint_output_round_trips_through_verify() {
+    let csv = csv_fixture("fp_round_trip", "X\n1\n2\n");
+    let out = sheet_output("fp_round_trip");
+    let import = vgrid()
+        .args(["sheet", "import", csv.to_str().unwrap(), out.to_str().unwrap()])
+        .output()
+        .expect("import");
+    assert!(import.status.success(), "stderr: {}", String::from_utf8_lossy(&import.stderr));
+
+    let fp = vgrid()
+        .args(["sheet", "fingerprint", out.to_str().unwrap()])
+        .output()
+        .expect("fingerprint");
+    assert!(fp.status.success());
+    let fp = String::from_utf8_lossy(&fp.stdout).trim().to_string();
+
+    let verify = vgrid()
+        .args(["sheet", "verify", out.to_str().unwrap(), "--fingerprint", &fp])
+        .output()
+        .expect("verify");
+    assert!(verify.status.success(), "verify should accept `sheet fingerprint` output {fp}. stderr: {}",
+        String::from_utf8_lossy(&verify.stderr));
+
+    // The legacy `len:hash` form and upper-case hex name the same fingerprint
+    let bare = fp.strip_prefix("v1:").expect("v1 fingerprint").to_string();
+    for alt in [bare, fp.to_uppercase().replacen("V1:", "v1:", 1)] {
+        let verify = vgrid()
+            .args(["sheet", "verify", out.to_str().unwrap(), "--fingerprint", &alt])
+            .output()
+            .expect("verify alt");
+        assert!(verify.status.success(), "verify should accept {alt}. stderr: {}",
+            String::from_utf8_lossy(&verify.stderr));
+    }
+
+    // A wrong build fingerprint still drifts
+    let wrong = format!("v1:{}", "1:00000000000000000000000000000000");
+    let drift = vgrid()
+        .args(["sheet", "verify", out.to_str().unwrap(), "--fingerprint", &wrong])
+        .output()
+        .expect("verify mismatch");
+    assert_eq!(drift.status.code(), Some(1));
+
+    std::fs::remove_file(&csv).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
 fn import_verify_mismatch_exits_1() {
     let csv = csv_fixture("import_verify_fail", "A\n1\n");
     let out = sheet_output("verify_fail");
@@ -1693,4 +1740,39 @@ fn inspect_calc_whole_rows_columns_and_literal_text() {
         }
     }
     std::fs::remove_file(csv).ok();
+}
+
+/// Commands that read values must not see the grid's two-decimal display.
+/// 0.062 was inspected as "0.06", exported to JSON as 0.06, `calc =1/8` printed
+/// 0.12, and `diff` called 0.062 and 0.064 a match.
+#[test]
+fn value_reading_commands_keep_full_precision() {
+    let csv = csv_fixture("precision", "id,v\n1,0.062\n");
+    let out = sheet_output("precision");
+    let import = vgrid()
+        .args(["sheet", "import", csv.to_str().unwrap(), out.to_str().unwrap()])
+        .output()
+        .expect("import");
+    assert!(import.status.success(), "stderr: {}", String::from_utf8_lossy(&import.stderr));
+
+    let inspect = vgrid().args(["sheet", "inspect", out.to_str().unwrap(), "B2", "--json"]).output().expect("inspect");
+    let inspect: serde_json::Value = serde_json::from_slice(&inspect.stdout).expect("valid JSON");
+    assert_eq!(inspect["value"], "0.062");
+
+    let value = vgrid().args(["sheet", "inspect", out.to_str().unwrap(), "B2", "--value"]).output().expect("inspect --value");
+    assert_eq!(String::from_utf8_lossy(&value.stdout).trim(), "0.062");
+
+    let json = vgrid().args(["convert", csv.to_str().unwrap(), "-t", "json"]).output().expect("convert");
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).expect("valid JSON");
+    assert_eq!(json[1][1], serde_json::json!(0.062));
+
+    let calc = vgrid().args(["calc", "--from", "csv", "=1/8"]).stdin(std::fs::File::open(&csv).unwrap()).output().expect("calc");
+    assert_eq!(String::from_utf8_lossy(&calc.stdout).trim(), "0.125");
+
+    let right = csv_fixture("precision_right", "id,v\n1,0.064\n");
+    let diff = vgrid().args(["diff", csv.to_str().unwrap(), right.to_str().unwrap(), "--key", "id"]).output().expect("diff");
+    let diff: serde_json::Value = serde_json::from_slice(&diff.stdout).expect("valid JSON");
+    assert_eq!(diff["summary"]["diff"], 1, "0.062 vs 0.064 must be a difference: {diff}");
+
+    for f in [&csv, &right, &out] { std::fs::remove_file(f).ok(); }
 }

@@ -41,6 +41,7 @@ pub fn set_app_menus(cx: &mut App) {
                 MenuItem::action("Export as TSV...", ExportTsv),
                 MenuItem::action("Export as JSON...", ExportJson),
                 MenuItem::action("Export to Excel (.xlsx)...", ExportXlsx),
+                MenuItem::action("Export to Excel with Password...", ExportXlsxWithPassword),
                 MenuItem::action("Export PDF...", ExportPdf),
                 MenuItem::action("Print...", PrintPreview),
                 MenuItem::separator(),
@@ -82,6 +83,8 @@ pub fn set_app_menus(cx: &mut App) {
                 MenuItem::action("Inspector", ToggleInspector),
                 MenuItem::action("Comments", ToggleCommentsSidebar),
                 MenuItem::separator(),
+                MenuItem::action("Toggle Limited Grid", ToggleLimitedGrid),
+                MenuItem::action("Shrink to data", ShrinkGridToData),
                 MenuItem::action("Show Formulas", ToggleFormulaView),
                 MenuItem::action("Show Zeros", ToggleShowZeros),
                 MenuItem::action("Show Toolbar", ToggleFormatBar),
@@ -149,7 +152,7 @@ pub fn set_app_menus(cx: &mut App) {
             name: "Help".into(),
             items: {
                 let mut items = vec![
-                    MenuItem::action("Keyboard Shortcuts...", ShowKeyTips),
+                    MenuItem::action("Keyboard Shortcuts...", ShowKeyboardShortcuts),
                     MenuItem::separator(),
                     MenuItem::action("About VisiGrid", ShowAbout),
                 ];

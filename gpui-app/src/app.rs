@@ -376,6 +376,26 @@ impl FormatBarState {
     }
 }
 
+/// A drag previews one height for disjoint, inclusive row ranges. The height
+/// map retains the originals until mouse-up, even when the whole sheet is selected.
+pub(crate) struct RowResize {
+    sheet_id: SheetId,
+    ranges: Vec<(usize, usize)>,
+    clipped: bool,
+    height: Option<f32>,
+}
+
+impl RowResize {
+    fn preview_height(&self, sheet_id: SheetId, row: usize) -> Option<f32> {
+        let height = self.height?;
+        if self.sheet_id != sheet_id {
+            return None;
+        }
+        let index = self.ranges.partition_point(|&(_, last)| last < row);
+        self.ranges.get(index).filter(|&&(first, _)| first <= row).map(|_| height)
+    }
+}
+
 pub struct Spreadsheet {
     // Core data
     /// The shared workbook entity. All mutations must go through update(cx, ...).
@@ -471,6 +491,10 @@ pub struct Spreadsheet {
     pub comment_search: Entity<crate::comment_sidebar::CommentSearch>,
     pub comment_list_scroll: gpui::ScrollHandle,
     pub goto_input: String,
+    pub(crate) password_prompt: Option<crate::views::password_dialog::PasswordPromptState>,
+    /// Window-local credential, never included in workbook or session snapshots.
+    pub(crate) source_xlsx_password: Option<visigrid_io::xlsx_crypto::Zeroizing<String>>,
+    pub(crate) count_dialog: Option<crate::count_dialog::CountDialog>,
     pub recovery_warning: Option<String>,
     pub pending_table_recovery: Option<(std::path::PathBuf, visigrid_io::table_recovery::TableLoadIssue)>,
     pub find_input: String,
@@ -496,8 +520,7 @@ pub struct Spreadsheet {
     pub(crate) palette_wheel_px: f32,
     pub palette_total_results: usize,  // Matches counted for the footer
     // Pre-palette state for preview/restore
-    pub(crate) palette_pre_selection: (usize, usize),
-    pub(crate) palette_pre_selection_end: Option<(usize, usize)>,
+    pub(crate) palette_pre_selection: crate::workbook_view::PrimarySelectionSnapshot,
     pub(crate) palette_pre_scroll: (usize, usize),
     pub palette_previewing: bool,  // True if user has previewed (Shift+Enter)
 
@@ -552,12 +575,17 @@ pub struct Spreadsheet {
     /// Updated whenever the active sheet changes.
     cached_sheet_id: SheetId,
 
+    /// Where each sheet was left (selection and scroll), restored when the
+    /// user switches back to it. Keyed by SheetId so it survives reordering.
+    /// Not saved with the file; cleared when another document loads.
+    pub(crate) sheet_view_memory: HashMap<SheetId, crate::sheet_ops::SheetViewMemory>,
+
     // Resize drag state
     pub resizing_col: Option<usize>,       // Column being resized (by right edge)
-    pub resizing_row: Option<usize>,       // Row being resized (by bottom edge)
+    pub resize_col_originals: Vec<(usize, Option<f32>)>, // Columns captured at drag start
+    pub(crate) resizing_row: Option<RowResize>,
     pub resize_start_pos: f32,             // Mouse position at drag start
     pub resize_start_size: f32,            // Original size at drag start
-    pub resize_start_original: Option<f32>, // Original map value (None = was default)
 
     // Menu bar state (Excel 2003 style dropdown menus)
     pub open_menu: Option<crate::mode::Menu>,
@@ -589,6 +617,12 @@ pub struct Spreadsheet {
     // Theme picker state
     pub theme_picker_query: String,        // Filter query
     pub theme_picker_selected: usize,      // Selected item index
+
+    // Keyboard Shortcuts window state
+    pub shortcuts_query: String,
+    pub shortcuts_section: Option<&'static str>,  // sidebar choice; None is "All"
+    pub shortcuts_custom: Vec<(String, String)>,  // keybindings.json as (keys, action), read when the window opens
+    pub shortcuts_scroll: gpui::ScrollHandle,
 
     // Drag selection state
     pub dragging_selection: bool,          // Currently dragging to select cells
@@ -774,6 +808,7 @@ pub struct Spreadsheet {
     pub theme_preview: Option<Theme>,  // For live preview in picker
 
     // Cell search cache (generation-based freshness)
+    pub(crate) limited_grid: crate::limited_grid::LimitedGrid,
     pub(crate) cells_rev: u64,  // Monotonically increasing; bumped on any cell value change
     pub(crate) cell_search_cache: CellSearchCache,
     pub(crate) named_range_usage_cache: NamedRangeUsageCache,
@@ -787,6 +822,10 @@ pub struct Spreadsheet {
 
     // Add conditional format state
     pub cf_input: String,                          // Typed rule: "=PRED -> STYLE"
+    pub cf_input_cursor: usize,                    // Caret byte offset in cf_input (0..=len)
+    pub cf_input_scroll_x: std::cell::Cell<f32>,   // Horizontal scroll offset (px) to keep caret visible
+    pub cf_style: Option<visigrid_engine::cond_format::CondStyle>, // Draft style shared with Format controls
+    pub cf_color_popover: Option<crate::color_palette::ColorTarget>, // Active inline palette (Text or Fill)
     pub cf_input_error: Option<String>,            // Parse error shown in dialog
     pub cf_target: Vec<visigrid_engine::validation::CellRange>,  // Selection when opened
     pub(crate) cf_draft: Option<crate::cond_format_ui::plan::Draft>, // Private, uncommitted preview
@@ -892,7 +931,11 @@ pub struct Spreadsheet {
     // Export report state (for Excel exports with warnings)
     pub pdf_export: Option<crate::pdf_export::PdfExportState>,
     pub export_result: Option<visigrid_io::xlsx::ExportResult>,
+    pub(crate) excel_export_prompt: Option<crate::file_ops::ExcelExportPrompt>,
+    pub(crate) excel_new_password: Option<crate::views::password_dialog::NewExcelPasswordState>,
     pub pending_xlsx_export: Option<crate::xlsx_export::ExportReview>, // Order and losses awaiting review
+    /// The export awaiting review was started by Export to Excel with Password.
+    pub(crate) pending_xlsx_export_set_password: bool,
     pub export_filename: Option<String>,  // Exported filename for display
 
     // Keyboard hints state (Vimium-style jump)
@@ -1291,6 +1334,9 @@ impl Spreadsheet {
             comment_search,
             comment_list_scroll: gpui::ScrollHandle::new(),
             goto_input: String::new(),
+            password_prompt: None,
+            source_xlsx_password: None,
+            count_dialog: None,
             recovery_warning: None,
             pending_table_recovery: None,
             find_input: String::new(),
@@ -1309,8 +1355,7 @@ impl Spreadsheet {
             palette_recent_files: Vec::new(),
             palette_wheel_px: 0.0,
             palette_total_results: 0,
-            palette_pre_selection: (0, 0),
-            palette_pre_selection_end: None,
+            palette_pre_selection: crate::workbook_view::PrimarySelectionSnapshot::default(),
             palette_pre_scroll: (0, 0),
             palette_previewing: false,
             internal_clipboard: None,
@@ -1348,11 +1393,12 @@ impl Spreadsheet {
             hidden_rows: HashMap::new(),
             hidden_cols: HashMap::new(),
             cached_sheet_id: initial_sheet_id,
+            sheet_view_memory: HashMap::new(),
             resizing_col: None,
+            resize_col_originals: Vec::new(),
             resizing_row: None,
             resize_start_pos: 0.0,
             resize_start_size: 0.0,
-            resize_start_original: None,
             open_menu: None,
             menu_highlight: None,
             sheet_rename_draft: None,
@@ -1372,6 +1418,10 @@ impl Spreadsheet {
             font_picker_wheel_px: 0.0,
             theme_picker_query: String::new(),
             theme_picker_selected: 0,
+            shortcuts_query: String::new(),
+            shortcuts_section: None,
+            shortcuts_custom: Vec::new(),
+            shortcuts_scroll: gpui::ScrollHandle::new(),
             dragging_selection: false,
             drag_autoscroll_task: None,
             drag_autoscroll_pointer: None,
@@ -1455,6 +1505,7 @@ impl Spreadsheet {
             transform_preview: None,
             theme,
             theme_preview: None,
+            limited_grid: Default::default(),
             cells_rev: 1,  // Start at 1 so cache (starting at 0) is immediately stale
             cell_search_cache: CellSearchCache::default(),
             named_range_usage_cache: NamedRangeUsageCache::default(),
@@ -1464,6 +1515,10 @@ impl Spreadsheet {
             rename_affected_cells: Vec::new(),
             rename_validation_error: None,
             cf_input: String::new(),
+            cf_input_cursor: 0,
+            cf_input_scroll_x: std::cell::Cell::new(0.0),
+            cf_style: None,
+            cf_color_popover: None,
             cf_input_error: None,
             cf_target: Vec::new(),
             cf_draft: None,
@@ -1537,7 +1592,10 @@ impl Spreadsheet {
 
             pdf_export: None,
             export_result: None,
+            excel_export_prompt: None,
+            excel_new_password: None,
             pending_xlsx_export: None,
+            pending_xlsx_export_set_password: false,
             export_filename: None,
 
             hint_state: crate::hints::HintState::default(),
@@ -1820,7 +1878,7 @@ impl Spreadsheet {
         use crate::validation_dropdown::ValidationDropdownState;
 
         self.sync_table_view(cx);
-        let (row, col) = self.view_state.selected;
+        let (row, col) = self.view_state.active_cell();
         let target = crate::validation_ui::plan::DropdownTarget::capture(self.wb(cx), &self.row_view, (row,col));
         if !target.is_current(self.wb(cx), &self.row_view, (row,col)) || self.is_row_hidden(target.cell.0) || self.is_col_hidden(col) { return; }
         let sheet_index = self.sheet_index(cx);
@@ -1883,7 +1941,7 @@ impl Spreadsheet {
         let Some(target) = &open_state.target else {
             self.close_validation_dropdown(DropdownCloseReason::SourceChanged, cx); return;
         };
-        if !target.is_current(self.wb(cx), &self.row_view, self.view_state.selected) || self.is_col_hidden(target.cell.1) {
+        if !target.is_current(self.wb(cx), &self.row_view, self.view_state.active_cell()) || self.is_col_hidden(target.cell.1) {
             self.close_validation_dropdown(DropdownCloseReason::SourceChanged, cx); return;
         }
     }
@@ -2216,6 +2274,7 @@ impl Spreadsheet {
     #[inline]
     pub(crate) fn bump_cells_rev(&mut self) {
         self.cells_rev = self.cells_rev.wrapping_add(1);
+        self.limited_grid.invalidate();
     }
 
     pub(crate) fn bump_cf_rules_rev(&mut self) {
@@ -2295,8 +2354,9 @@ impl Spreadsheet {
         match action {
             SearchAction::RunCommand(cmd) => self.dispatch_command(cmd, window, cx),
             SearchAction::JumpToCell { row, col } => {
-                self.view_state.selected = (row, col);
-                self.view_state.selection_end = None;
+                if !self.allow_grid_jump(self.sheet_index(cx), row, col, cx) { return; }
+                self.view_state.set_single_cell((row, col));
+                self.sync_limited_grid(cx);
                 self.ensure_cell_visible(row, col);
                 cx.notify();
             }
@@ -2385,8 +2445,7 @@ impl Spreadsheet {
             CommandId::GoToCell => self.show_goto(cx),
             CommandId::FindInCells => self.show_find(cx),
             CommandId::GoToStart => {
-                self.view_state.selected = (0, 0);
-                self.view_state.selection_end = None;
+                self.view_state.set_single_cell((0, 0));
                 self.view_state.scroll_row = self.view_state.frozen_rows;
                 self.view_state.scroll_col = self.view_state.frozen_cols;
                 cx.notify();
@@ -2537,6 +2596,8 @@ impl Spreadsheet {
             CommandId::PrintPreview => self.show_print_preview(cx),
             CommandId::ExportTsv => self.export_tsv(cx),
             CommandId::ExportJson => self.export_json(cx),
+            CommandId::ExportXlsx => self.export_xlsx(cx),
+            CommandId::ExportXlsxWithPassword => self.export_xlsx_with_password(cx),
 
             // Appearance
             CommandId::SelectTheme => self.show_theme_picker(cx),
@@ -2559,6 +2620,8 @@ impl Spreadsheet {
                 self.profiler_hotspots = Vec::new();
                 cx.notify();
             }
+            CommandId::ToggleLimitedGrid => self.toggle_limited_grid(cx),
+            CommandId::ShrinkGridToData => self.shrink_grid_to_data(cx),
             CommandId::ToggleMinimap => {
                 self.minimap_visible = !self.minimap_visible;
                 cx.notify();
@@ -2597,17 +2660,7 @@ impl Spreadsheet {
             CommandId::SwitchWindow => cx.dispatch_action(&crate::actions::SwitchWindow),
 
             // Help
-            CommandId::ShowShortcuts => {
-                #[cfg(target_os = "macos")]
-                {
-                    self.status_message = Some("Shortcuts: Cmd+D Fill Down, Cmd+R Fill Right, Cmd+Enter Multi-edit, Cmd+` Switch Window".into());
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.status_message = Some("Shortcuts: Ctrl+D Fill Down, Ctrl+R Fill Right, Ctrl+Enter Multi-edit, Ctrl+` Switch Window".into());
-                }
-                cx.notify();
-            }
+            CommandId::ShowShortcuts => self.show_shortcuts(cx),
             CommandId::OpenKeybindings => {
                 self.open_keybindings(cx);
             }
@@ -2640,6 +2693,8 @@ impl Spreadsheet {
             CommandId::NextSheet => self.next_sheet(cx),
             CommandId::PrevSheet => self.prev_sheet(cx),
             CommandId::AddSheet => self.add_sheet(cx),
+            CommandId::MoveSheetLeft => self.move_active_sheet_by(-1, cx),
+            CommandId::MoveSheetRight => self.move_active_sheet_by(1, cx),
             CommandId::CreateTable => self.create_table_dialog(cx),
             CommandId::InsertPivotTable => self.insert_pivot_table(cx),
             CommandId::RefreshPivot => self.refresh_pivot(cx),
@@ -3248,6 +3303,9 @@ impl Spreadsheet {
                 .copied()
                 .unwrap_or(self.metrics.default_cell_sizes.row_height);
         }
+        if let Some(height) = self.resizing_row.as_ref().and_then(|drag| drag.preview_height(self.cached_sheet_id, row)) {
+            return height;
+        }
         self.row_heights
             .get(&self.cached_sheet_id)
             .and_then(|sheet_heights| sheet_heights.get(&row))
@@ -3271,72 +3329,6 @@ impl Spreadsheet {
         let sheet_widths = self.col_widths.entry(sheet_id).or_insert_with(HashMap::new);
         // A manual resize is explicit even when it equals today's preference.
         sheet_widths.insert(col, width);
-    }
-
-    /// Set row height for the current sheet
-    pub fn set_row_height(&mut self, row: usize, height: f32) {
-        // Deliberately not `clamp`. For a NaN input `max(12.0)` yields
-        // 12.0, because f32::max prefers the non-NaN operand, while
-        // `clamp` propagates NaN into the size map.
-        // Sizes are persisted with the session, so it would outlive a restart.
-        #[allow(clippy::manual_clamp)]
-        let height = height.max(12.0).min(200.0); // 12-200px
-        let sheet_heights = self.row_heights.entry(self.cached_sheet_id).or_insert_with(HashMap::new);
-        sheet_heights.insert(row, height);
-    }
-
-    /// Record a column width change to history (for undo/redo support).
-    /// Called on mouse up after a resize drag to coalesce all drag events into one history entry.
-    pub fn record_col_width_change(&mut self, col: usize, old: Option<f32>, cx: &mut Context<Self>) {
-        if self.block_if_previewing(cx) { return; }
-        // Get the current value from the map
-        let new = self.col_widths
-            .get(&self.cached_sheet_id)
-            .and_then(|m| m.get(&col))
-            .copied();
-
-        // Only record if something actually changed
-        if old != new {
-            // Use SheetId (stable across sheet reorder/delete) instead of index
-            let sheet_id = self.cached_sheet_id;
-            self.record_action_with_provenance(cx,
-                crate::history::UndoAction::ColumnWidthSet {
-                    sheet_id,
-                    col,
-                    old,
-                    new,
-                },
-                None,
-            );
-            self.is_modified = true;
-        }
-    }
-
-    /// Record a row height change to history (for undo/redo support).
-    /// Called on mouse up after a resize drag to coalesce all drag events into one history entry.
-    pub fn record_row_height_change(&mut self, row: usize, old: Option<f32>, cx: &mut Context<Self>) {
-        if self.block_if_previewing(cx) { return; }
-        // Get the current value from the map
-        let new = self.row_heights
-            .get(&self.cached_sheet_id)
-            .and_then(|m| m.get(&row))
-            .copied();
-
-        // Only record if something actually changed
-        if old != new {
-            // Use SheetId (stable across sheet reorder/delete) instead of index
-            let sheet_id = self.cached_sheet_id;
-            self.record_action_with_provenance(cx,
-                crate::history::UndoAction::RowHeightSet {
-                    sheet_id,
-                    row,
-                    old,
-                    new,
-                },
-                None,
-            );
-            self.is_modified = true;
-        }
     }
 
     /// Get mutable reference to column widths map for the current sheet
@@ -3504,7 +3496,7 @@ impl Spreadsheet {
 
     /// Get the bounding rect of the currently selected (active) cell in grid-relative coordinates.
     pub fn active_cell_rect(&self) -> CellRect {
-        let (row, col) = self.view_state.selected;
+        let (row, col) = self.view_state.active_cell();
         self.cell_rect(row, col)
     }
 
@@ -3691,7 +3683,13 @@ impl Spreadsheet {
         window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
-        let cols = if self.is_col_header_selected(clicked_col) {
+        let cols = self.header_resize_columns(clicked_col);
+        self.fit_columns(cols, window, cx);
+    }
+
+    /// A header resize uses the same selected columns as header auto-fit.
+    fn header_resize_columns(&self, clicked_col: usize) -> Vec<usize> {
+        if self.is_col_header_selected(clicked_col) {
             let mut cols = Vec::new();
             for ((_, min_col), (_, max_col)) in self.all_selection_ranges() {
                 for col in min_col..=max_col {
@@ -3703,8 +3701,216 @@ impl Spreadsheet {
             cols
         } else {
             vec![clicked_col]
-        };
-        self.fit_columns(cols, window, cx);
+        }
+    }
+
+    pub(crate) fn begin_col_resize(&mut self, col: usize, x: f32, cx: &mut Context<Self>) {
+        if self.block_if_previewing(cx) {
+            return;
+        }
+        self.resizing_col = Some(col);
+        self.resize_start_pos = x;
+        self.resize_start_size = self.col_width(col);
+        self.resize_col_originals = self
+            .header_resize_columns(col)
+            .into_iter()
+            .map(|col| {
+                (
+                    col,
+                    self.col_widths
+                        .get(&self.cached_sheet_id)
+                        .and_then(|m| m.get(&col))
+                        .copied(),
+                )
+            })
+            .collect();
+        cx.notify();
+    }
+
+    pub(crate) fn update_col_resize(&mut self, x: f32, cx: &mut Context<Self>) {
+        if self.resizing_col.is_none() || self.block_if_previewing(cx) {
+            return;
+        }
+        let delta = (x - self.resize_start_pos) / self.metrics.zoom;
+        let originals = self.resize_col_originals.clone();
+        if delta == 0.0 {
+            // A click, or returning to the start, must not change other columns
+            // or turn preference-sized columns into explicit widths.
+            let widths = self.col_widths.entry(self.cached_sheet_id).or_default();
+            for (col, old) in originals {
+                if let Some(width) = old {
+                    widths.insert(col, width);
+                } else {
+                    widths.remove(&col);
+                }
+            }
+        } else {
+            let width = self.resize_start_size + delta;
+            for (col, _) in originals {
+                self.set_col_width(col, width);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn finish_col_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing_col.take().is_none() {
+            return;
+        }
+        let originals = std::mem::take(&mut self.resize_col_originals);
+        if self.block_if_previewing(cx) {
+            return;
+        }
+        let sheet_id = self.cached_sheet_id;
+        let mut actions = Vec::new();
+        for (col, old) in originals {
+            let new = self
+                .col_widths
+                .get(&sheet_id)
+                .and_then(|m| m.get(&col))
+                .copied();
+            if old != new {
+                actions.push(crate::history::UndoAction::ColumnWidthSet {
+                    sheet_id,
+                    col,
+                    old,
+                    new,
+                });
+            }
+        }
+        if !actions.is_empty() {
+            let action = if actions.len() == 1 {
+                actions.remove(0)
+            } else {
+                crate::history::UndoAction::Group {
+                    actions,
+                    description: "Resize columns".into(),
+                }
+            };
+            self.record_action_with_provenance(cx, action, None);
+            self.is_modified = true;
+            self.request_title_refresh(cx);
+        }
+        cx.notify();
+    }
+
+    fn header_resize_rows(&self, clicked_row: usize, cx: &App) -> (Vec<(usize, usize)>, bool) {
+        // Table views keep their existing single-header resize.
+        if self.table_view_installed || !self.is_row_header_selected(clicked_row) {
+            return (vec![(clicked_row, clicked_row)], false);
+        }
+
+        // Like row auto-fit, include all row indices in each range, irrespective
+        // of visibility. Merge overlaps without enumerating the individual rows.
+        let mut ranges: Vec<_> = self.all_selection_ranges().into_iter()
+            .map(|((first, _), (last, _))| (first, last))
+            .collect();
+        let mut clipped = false;
+        if ranges.iter().any(|&(_, last)| last == NUM_ROWS - 1) {
+            let last_visible = |view: &WorkbookViewState| {
+                let rows = self.pane_rows(view);
+                rows.body.last().or_else(|| rows.frozen.last()).map_or(0, |slot| slot.index)
+            };
+            let mut bound = self.sheet(cx).data_extent().0.max(last_visible(&self.view_state));
+            if let Some(pane) = &self.split_pane {
+                bound = bound.max(last_visible(&pane.view_state));
+            }
+            if let Some(heights) = self.row_heights.get(&self.cached_sheet_id) {
+                bound = bound.max(heights.keys().copied().max().unwrap_or(0));
+            }
+            // Full-column and whole-sheet selections retain engine bounds in Limited Grid.
+            bound = bound.min(self.grid_rows() - 1).max(clicked_row);
+            if bound < NUM_ROWS - 1 {
+                clipped = true;
+                ranges.retain_mut(|(first, last)| {
+                    if *last == NUM_ROWS - 1 {
+                        *last = bound;
+                    }
+                    *first <= *last
+                });
+            }
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (first, last) in ranges {
+            if let Some(previous) = merged.last_mut() {
+                if first <= previous.1.saturating_add(1) {
+                    previous.1 = previous.1.max(last);
+                    continue;
+                }
+            }
+            merged.push((first, last));
+        }
+        (merged, clipped)
+    }
+
+    pub(crate) fn begin_row_resize(&mut self, row: usize, y: f32, cx: &mut Context<Self>) {
+        if self.block_if_previewing(cx) { return; }
+        self.resize_start_pos = y;
+        self.resize_start_size = self.row_height(row);
+        let (ranges, clipped) = self.header_resize_rows(row, cx);
+        self.resizing_row = Some(RowResize {
+            sheet_id: self.cached_sheet_id,
+            ranges,
+            clipped,
+            height: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn update_row_resize(&mut self, y: f32, cx: &mut Context<Self>) {
+        if self.block_if_previewing(cx) { return; }
+        let Some(drag) = &mut self.resizing_row else { return; };
+        let screen_delta = y - self.resize_start_pos;
+        // Active Table views retain their existing single-row drag behavior.
+        let delta = if self.table_view_installed { screen_delta } else { screen_delta / self.metrics.zoom };
+        // f32::max selects 12 for NaN, keeping invalid heights out of the saved layout.
+        #[allow(clippy::manual_clamp)]
+        let height = (self.resize_start_size + delta).max(12.0).min(200.0);
+        drag.height = (screen_delta != 0.0 || self.table_view_installed).then_some(height);
+        cx.notify();
+    }
+
+    pub(crate) fn finish_row_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.resizing_row.take() else { return; };
+        if self.block_if_previewing(cx) || drag.sheet_id != self.cached_sheet_id { return; }
+        let Some(height) = drag.height else { return; };
+
+        let mut actions = Vec::new();
+        let heights = self.row_heights.entry(drag.sheet_id).or_default();
+        for &(first, last) in &drag.ranges {
+            for row in first..=last {
+                let old = heights.insert(row, height);
+                if old != Some(height) {
+                    actions.push(crate::history::UndoAction::RowHeightSet {
+                        sheet_id: drag.sheet_id, row, old, new: Some(height),
+                    });
+                }
+            }
+        }
+        if !actions.is_empty() {
+            let action = if actions.len() == 1 {
+                actions.remove(0)
+            } else {
+                crate::history::UndoAction::Group { actions, description: "Resize rows".into() }
+            };
+            self.record_action_with_provenance(cx, action, None);
+            self.is_modified = true;
+            self.request_title_refresh(cx);
+        }
+        if drag.clipped {
+            let labels = drag.ranges.iter().map(|&(first, last)| {
+                if first == last { (first + 1).to_string() }
+                else { format!("{}–{}", first + 1, last + 1) }
+            }).collect::<Vec<_>>().join(", ");
+            let note = if self.limited_grid.enabled {
+                "Rows below keep their existing heights."
+            } else {
+                "Empty rows below keep the default height."
+            };
+            self.status_message = Some(format!("Resized rows {labels}. {note}"));
+        }
+        cx.notify();
     }
 
     /// Auto-fit all columns that have content (for agent-built sheets).
@@ -4022,8 +4228,8 @@ impl Spreadsheet {
 
     // Cell reference (A1, B2, etc.)
     pub fn cell_ref(&self) -> String {
-        let row = if self.table_view_installed { self.row_view.view_to_data(self.view_state.selected.0) } else { self.view_state.selected.0 };
-        format!("{}{}", Self::col_letter(self.view_state.selected.1), row + 1)
+        let row = if self.table_view_installed { self.row_view.view_to_data(self.view_state.active_cell().0) } else { self.view_state.active_cell().0 };
+        format!("{}{}", Self::col_letter(self.view_state.active_cell().1), row + 1)
     }
 
 
@@ -4109,7 +4315,7 @@ impl Spreadsheet {
     /// Extend selection to cell A1 (Ctrl+Shift+Home)
     pub fn extend_to_start(&mut self, cx: &mut Context<Self>) {
         if self.mode.is_editing() { return; }
-        self.view_state.selection_end = Some((0, 0));
+        self.view_state.set_selection_end(Some((0, 0)));
         self.view_state.scroll_row = self.view_state.frozen_rows;
         self.view_state.scroll_col = self.view_state.frozen_cols;
         cx.notify();
@@ -4118,23 +4324,18 @@ impl Spreadsheet {
     /// Extend selection to last cell (Ctrl+Shift+End)
     pub fn extend_to_end(&mut self, cx: &mut Context<Self>) {
         if self.mode.is_editing() { return; }
-        self.view_state.selection_end = Some((NUM_ROWS - 1, NUM_COLS - 1));
+        self.view_state.set_selection_end(Some((NUM_ROWS - 1, NUM_COLS - 1)));
         self.ensure_visible(cx);
     }
 
     /// Select current region (Ctrl+Shift+*) — selects contiguous data block around active cell
     pub fn select_current_region(&mut self, cx: &mut Context<Self>) {
         if self.mode.is_editing() { return; }
-        let (row, col) = self.view_state.selected;
+        let (row, col) = self.view_state.active_cell();
         let (min_row, min_col, max_row, max_col) =
             crate::ai::find_current_region(self.sheet(cx), row, col);
         // Anchor at top-left, extend to bottom-right
-        self.view_state.selected = (min_row, min_col);
-        self.view_state.selection_end = if (min_row, min_col) == (max_row, max_col) {
-            None  // Single cell — no range needed
-        } else {
-            Some((max_row, max_col))
-        };
+        self.view_state.set_range((min_row, min_col), (max_row, max_col));
         self.ensure_visible(cx);
         let rows = max_row - min_row + 1;
         let cols = max_col - min_col + 1;
@@ -4156,7 +4357,7 @@ impl Spreadsheet {
             cx.notify();
         } else {
             // Start editing then insert newline
-            let (row, col) = self.view_state.selected;
+            let (row, col) = self.view_state.active_cell();
             self.edit_original = self.sheet(cx).get_raw(row, col);
             self.clear_edit_marks();
             self.edit_value = self.edit_original.clone();
@@ -4292,7 +4493,7 @@ impl Spreadsheet {
                 "Can't {op_name}: {what} {} merged. Press Ctrl+Alt+C to convert to Center Across Selection: same look, and {op_name} works.",
                 if blocking.len() == 1 { "is" } else { "are" }
             );
-            self.merge_block_offer = Some((convertible, self.view_state.selected, message.clone()));
+            self.merge_block_offer = Some((convertible, self.view_state.active_cell(), message.clone()));
             self.status_message = Some(message);
         } else {
             self.merge_block_offer = None;
@@ -4326,6 +4527,7 @@ impl Render for Spreadsheet {
         self.sync_freeze_panes(frozen);
         // Drain pending session server requests (TCP → GUI bridge)
         self.drain_session_requests(cx);
+        self.sync_limited_grid(cx);
 
         // Flush batched navigation moves (multiple arrow repeats → one batch per frame)
         self.flush_pending_nav_moves(cx);
@@ -4476,7 +4678,7 @@ impl Render for Spreadsheet {
         // Update formula bar display cache (only when not editing)
         // This avoids re-parsing on every render
         if !self.mode.is_editing() {
-            let cell = self.view_state.selected;
+            let cell = self.view_state.active_cell();
             let row = self.view_to_data(cell.0, cx);
             let formula = self.sheet(cx).get_raw(row, cell.1);
 

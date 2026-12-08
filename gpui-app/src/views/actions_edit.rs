@@ -152,6 +152,17 @@ pub(crate) fn bind(
                 }
                 return;
             }
+            // Password prompt dialog: paste into masked password input
+            if this.mode == Mode::PasswordPrompt {
+                if let Some(item) = cx.read_from_clipboard() {
+                    if let Some(text) = item.text() {
+                        for c in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                            this.password_prompt_insert_char(c, cx);
+                        }
+                    }
+                }
+                return;
+            }
             // GoTo dialog: paste into input
             if this.mode == Mode::GoTo {
                 if let Some(item) = cx.read_from_clipboard() {
@@ -194,6 +205,17 @@ pub(crate) fn bind(
             }
         }))
         // Insert/Delete rows/columns (Ctrl+= / Ctrl+-)
+        .on_action(cx.listener(|this, _: &InsertRowsOrColsWithCount, window, cx| {
+            if this.guard_terminal_focus(window, cx, "InsertRowsOrColsWithCount") { return; }
+            if this.mode != crate::mode::Mode::Navigation || this.ui.format_bar.size_editing { return; }
+            let axis = if this.is_col_selection() {
+                visigrid_engine::structural::Axis::Col
+            } else {
+                visigrid_engine::structural::Axis::Row
+            };
+            this.show_insert_count(axis, false, cx);
+            window.focus(&this.focus_handle, cx);
+        }))
         .on_action(cx.listener(|this, _: &InsertRowsOrCols, window, cx| {
             if !this.mode.is_editing() {
                 this.insert_rows_or_cols(cx);
@@ -318,6 +340,7 @@ pub(crate) fn bind(
                 Mode::Preferences => { this.apply_cell_size_input(cx); }
                 Mode::ColorPicker => this.color_picker_execute(window, cx),
                 Mode::ThemePicker => this.theme_picker_execute(window, cx),
+                Mode::Shortcuts => {}
                 Mode::CloudOpen => this.cloud_open_selected(cx),
                 Mode::ExportPdf => this.confirm_pdf_action(cx),
                 Mode::CsvImport => {
@@ -329,6 +352,7 @@ pub(crate) fn bind(
                 Mode::FontPicker => this.font_picker_execute(cx),
                 Mode::Command => this.palette_execute(window, cx),
                 Mode::GoTo => this.confirm_goto(cx),
+                Mode::PasswordPrompt => this.confirm_password_prompt(cx),
                 Mode::CreateNamedRange => this.confirm_create_named_range(cx),
                 Mode::AddCondFormat => this.confirm_add_cond_format(cx),
                 _ => {
@@ -347,7 +371,7 @@ pub(crate) fn bind(
             }
             // Shift+Enter: confirm and move up (or just move up in nav mode)
             match this.mode {
-                Mode::ThemePicker | Mode::FontPicker | Mode::Command | Mode::GoTo | Mode::CloudOpen => {
+                Mode::ThemePicker | Mode::Shortcuts | Mode::FontPicker | Mode::Command | Mode::GoTo | Mode::PasswordPrompt | Mode::CloudOpen => {
                     // Shift+Enter does nothing special in these modes
                 }
                 _ => {
@@ -434,6 +458,8 @@ pub(crate) fn bind(
                 this.hide_palette(cx);
             } else if this.mode == Mode::GoTo {
                 this.hide_goto(cx);
+            } else if this.mode == Mode::PasswordPrompt {
+                this.cancel_password_prompt(cx);
             } else if this.mode == Mode::Find {
                 this.hide_find(cx);
             } else if this.mode == Mode::FontPicker {
@@ -454,6 +480,8 @@ pub(crate) fn bind(
                 this.hide_paste_special(cx);
             } else if this.mode == Mode::About {
                 this.hide_about(cx);
+            } else if this.mode == Mode::Shortcuts {
+                this.hide_shortcuts(cx);
             } else if this.mode == Mode::RenameSymbol {
                 this.hide_rename_symbol(cx);
             } else if this.mode == Mode::CreateNamedRange {
@@ -531,6 +559,7 @@ pub(crate) fn bind(
         }))
         .on_action(cx.listener(|this, _: &TabNext, window, cx| {
             if this.mode == Mode::Preferences { this.cell_size_input_tab(cx); return; }
+            if this.mode == Mode::Shortcuts { this.shortcuts_step_section(1, cx); return; }
             if this.guard_terminal_focus(window, cx, "TabNext") { return; }
             if this.mode == Mode::CsvImport { this.csv_dialog_focus(1, cx); return; }
             if this.mode == Mode::ExportPdf {
@@ -573,13 +602,14 @@ pub(crate) fn bind(
             } else {
                 // Nav mode: Tab also sets origin for tab-chain return
                 if this.tab_chain_origin_col.is_none() {
-                    this.tab_chain_origin_col = Some(this.view_state.selected.1);
+                    this.tab_chain_origin_col = Some(this.view_state.active_cell().1);
                 }
                 this.move_selection(0, 1, cx);
             }
         }))
         .on_action(cx.listener(|this, _: &TabPrev, window, cx| {
             if this.mode == Mode::Preferences { this.cell_size_input_tab(cx); return; }
+            if this.mode == Mode::Shortcuts { this.shortcuts_step_section(-1, cx); return; }
             if this.guard_terminal_focus(window, cx, "TabPrev") { return; }
             if this.mode == Mode::CsvImport { this.csv_dialog_focus(-1, cx); return; }
             if this.mode == Mode::ExportPdf {
@@ -603,7 +633,7 @@ pub(crate) fn bind(
             } else {
                 // Nav mode: Shift+Tab also sets origin for tab-chain return
                 if this.tab_chain_origin_col.is_none() {
-                    this.tab_chain_origin_col = Some(this.view_state.selected.1);
+                    this.tab_chain_origin_col = Some(this.view_state.active_cell().1);
                 }
                 this.move_selection(0, -1, cx);
             }
@@ -660,10 +690,14 @@ pub(crate) fn bind(
                 this.palette_backspace(cx);
             } else if this.mode == Mode::GoTo {
                 this.goto_backspace(cx);
+            } else if this.mode == Mode::PasswordPrompt {
+                this.password_prompt_backspace(cx);
             } else if this.mode == Mode::Find {
                 this.find_backspace(cx);
             } else if this.mode == Mode::ThemePicker {
                 this.theme_picker_backspace(cx);
+            } else if this.mode == Mode::Shortcuts {
+                this.shortcuts_backspace(cx);
             } else if this.mode == Mode::FontPicker {
                 this.font_picker_backspace(cx);
             } else if this.mode == Mode::RenameSymbol {
@@ -682,11 +716,11 @@ pub(crate) fn bind(
                 this.update_edit_scroll(window, cx);
             } else if this.mode == Mode::Navigation {
                 // Single text cell: enter edit mode and delete last char
-                let is_single_cell = this.view_state.selection_end.is_none()
-                    || this.view_state.selection_end == Some(this.view_state.selected);
+                let is_single_cell = !this.view_state.is_primary_multi_cell()
+                    && this.view_state.additional_selections.is_empty();
                 let is_text = {
                     use visigrid_engine::cell::CellValue;
-                    let (row, col) = this.view_state.selected;
+                    let (row, col) = this.view_state.active_cell();
                     matches!(this.sheet(cx).get_cell(row, col).value, CellValue::Text(_))
                 };
 
@@ -724,8 +758,13 @@ pub(crate) fn bind(
                 cx.notify();
                 return;
             }
-            this.delete_char(cx);
-            this.update_edit_scroll(window, cx);
+            if this.mode == Mode::Navigation {
+                this.delete_selection(cx);
+                this.update_title_if_needed(window, cx);
+            } else if this.mode.is_editing() {
+                this.delete_char(cx);
+                this.update_edit_scroll(window, cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &FillDown, window, cx| {
             this.fill_down(cx);
@@ -770,8 +809,8 @@ pub(crate) fn bind(
                 this.update_edit_scroll(window, cx);
             } else {
                 // Navigation mode: go to first column of current row
-                this.view_state.selected.1 = 0;
-                this.view_state.selection_end = None;
+                let row = this.view_state.active_cell().0;
+                this.view_state.set_single_cell((row, 0));
                 this.view_state.scroll_col = this.view_state.frozen_cols;
                 cx.notify();
             }
@@ -782,8 +821,8 @@ pub(crate) fn bind(
                 this.update_edit_scroll(window, cx);
             } else {
                 // Navigation mode: go to last column of current row
-                this.view_state.selected.1 = crate::app::NUM_COLS - 1;
-                this.view_state.selection_end = None;
+                let row = this.view_state.active_cell().0;
+                this.view_state.set_single_cell((row, crate::app::NUM_COLS - 1));
                 this.view_state.scroll_col = crate::app::NUM_COLS.saturating_sub(this.visible_cols());
                 cx.notify();
             }

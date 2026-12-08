@@ -22,6 +22,7 @@ pub(crate) mod format_bar;
 pub(crate) mod ribbon;
 mod formula_bar;
 mod goto_dialog;
+pub mod password_dialog;
 mod grid;
 mod headers;
 pub mod impact_preview;
@@ -47,6 +48,7 @@ pub(crate) mod review_overview_rail;
 mod menu_bar;
 mod status_bar;
 mod theme_picker;
+mod shortcuts_dialog;
 mod tour;
 mod number_format_dialog;
 mod validation_dialog;
@@ -101,11 +103,13 @@ pub fn render_spreadsheet(app: &mut Spreadsheet, window: &mut Window, cx: &mut C
 
     let editing = app.mode.is_editing();
     let show_goto = app.mode == Mode::GoTo;
+    let show_password_prompt = app.mode == Mode::PasswordPrompt;
     let show_find = app.mode == Mode::Find;
     let show_command = app.mode == Mode::Command;
     let show_font_picker = app.mode == Mode::FontPicker;
     let show_theme_picker = app.mode == Mode::ThemePicker;
     let show_about = app.mode == Mode::About;
+    let show_shortcuts = app.mode == Mode::Shortcuts;
     let show_rename_symbol = app.mode == Mode::RenameSymbol;
     let show_create_named_range = app.mode == Mode::CreateNamedRange;
     let show_add_cond_format = app.mode == Mode::AddCondFormat;
@@ -178,7 +182,7 @@ pub fn render_spreadsheet(app: &mut Spreadsheet, window: &mut Window, cx: &mut C
             style: Default::default(),
         })
         .relative()
-        .key_context(if app.comment_editor.is_some() { "CommentEditor" } else if app.mode == Mode::Preferences { "Preferences" } else if app.comments_sidebar_visible && app.comment_search.read(cx).focus.is_focused(window) { "CommentSearch" } else { "Spreadsheet" })
+        .key_context(if app.excel_export_prompt.is_some() || app.excel_new_password.is_some() { "ExcelExportPassword" } else if app.count_dialog.is_some() { "CountDialog" } else if app.comment_editor.is_some() { "CommentEditor" } else if app.mode == Mode::Preferences { "Preferences" } else if app.comments_sidebar_visible && app.comment_search.read(cx).focus.is_focused(window) { "CommentSearch" } else { "Spreadsheet" })
         .track_focus(&app.focus_handle);
     let el = actions_nav::bind(el, cx);
     let el = actions_edit::bind(el, cx);
@@ -233,7 +237,7 @@ pub fn render_spreadsheet(app: &mut Spreadsheet, window: &mut Window, cx: &mut C
             }
         }))
         // Mouse wheel scrolling (or zoom with Ctrl/Cmd)
-        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
             // Don't scroll the grid when the terminal panel has focus —
             // the terminal's own scroll handler handles it and calls stop_propagation,
             // but this guard is defense-in-depth for edge cases.
@@ -312,24 +316,17 @@ pub fn render_spreadsheet(app: &mut Spreadsheet, window: &mut Window, cx: &mut C
                 && this.block_if_previewing(cx)
             {
                 this.resizing_col = None;
+                this.resize_col_originals.clear();
                 this.resizing_row = None;
                 return;
             }
             // Handle column resize drag
-            if let Some(col) = this.resizing_col {
-                let x: f32 = event.position.x.into();
-                let delta = x - this.resize_start_pos;
-                let new_width = this.resize_start_size + delta;
-                this.set_col_width(col, new_width);
-                cx.notify();
+            if this.resizing_col.is_some() {
+                this.update_col_resize(event.position.x.into(), cx);
             }
             // Handle row resize drag
-            if let Some(row) = this.resizing_row {
-                let y: f32 = event.position.y.into();
-                let delta = y - this.resize_start_pos;
-                let new_height = this.resize_start_size + delta;
-                this.set_row_height(row, new_height);
-                cx.notify();
+            if this.resizing_row.is_some() {
+                this.update_row_resize(event.position.y.into(), cx);
             }
             // Handle column header selection drag
             if this.dragging_col_header {
@@ -371,18 +368,8 @@ pub fn render_spreadsheet(app: &mut Spreadsheet, window: &mut Window, cx: &mut C
                 cx.notify();
             }
             // End column/row resize and record to history (coalescing)
-            if let Some(col) = this.resizing_col.take() {
-                // Record the sizing change to history (coalesces all drag events into one entry)
-                let old = this.resize_start_original.take();
-                this.record_col_width_change(col, old, cx);
-                cx.notify();
-            }
-            if let Some(row) = this.resizing_row.take() {
-                // Record the sizing change to history (coalesces all drag events into one entry)
-                let old = this.resize_start_original.take();
-                this.record_row_height_change(row, old, cx);
-                cx.notify();
-            }
+            this.finish_col_resize(cx);
+            this.finish_row_resize(cx);
             // End header selection drag
             if this.dragging_row_header {
                 this.end_row_header_drag(cx);
@@ -838,8 +825,20 @@ pub fn render_spreadsheet(app: &mut Spreadsheet, window: &mut Window, cx: &mut C
         })
         .when(crate::comments::reader_visible(app, cx), |div| div.child(crate::comments::render_reader(app, window, cx)))
         .when(app.comment_editor.is_some(), |div| div.child(crate::comments::render(app, window, cx)))
+        .when(app.count_dialog.is_some(), |div| {
+            div.child(crate::count_dialog::render(app, window, cx))
+        })
         .when(show_goto, |div| {
             div.child(goto_dialog::render_goto_dialog(app, cx))
+        })
+        .when_some(app.excel_export_prompt.as_ref(), |div, prompt| {
+            div.child(password_dialog::render_export_prompt(app, prompt.focused, cx))
+        })
+        .when(app.excel_new_password.is_some(), |div| {
+            div.child(password_dialog::render_new_excel_password(app, cx))
+        })
+        .when(show_password_prompt, |div| {
+            div.child(password_dialog::render_password_dialog(app, cx))
         })
         .when(show_find, |div| {
             div.child(find_dialog::render_find_dialog(app, cx))
@@ -855,6 +854,9 @@ pub fn render_spreadsheet(app: &mut Spreadsheet, window: &mut Window, cx: &mut C
         })
         .when(show_theme_picker, |div| {
             div.child(theme_picker::render_theme_picker(app, cx))
+        })
+        .when(show_shortcuts, |div| {
+            div.child(shortcuts_dialog::render_shortcuts_dialog(app, cx))
         })
         .when(show_preferences, |div| {
             div.child(preferences_panel::render_preferences_panel(app, cx))
@@ -979,7 +981,7 @@ pub fn render_spreadsheet(app: &mut Spreadsheet, window: &mut Window, cx: &mut C
             div.child(named_range_dialogs::render_create_named_range_dialog(app, cx))
         })
         .when(show_add_cond_format, |div| {
-            div.child(cond_format_dialog::render_add_cond_format_dialog(app, cx))
+            div.child(cond_format_dialog::render_add_cond_format_dialog(app, window, cx))
         })
         .when(show_edit_description, |div| {
             div.child(named_range_dialogs::render_edit_description_dialog(app))

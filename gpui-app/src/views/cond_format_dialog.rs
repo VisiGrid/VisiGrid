@@ -3,11 +3,20 @@
 use gpui::{prelude::FluentBuilder, *};
 
 use crate::{
-    app::Spreadsheet, cond_format_ui::format_range_label, theme::TokenKey, ui::modal_overlay,
+    app::Spreadsheet,
+    color_palette::{self, rgba_to_hsla, ColorTarget, STANDARD_COLORS},
+    cond_format_ui::{effective_cf_override, format_range_label, split_rule_input_at_caret},
+    theme::TokenKey,
+    ui::modal_overlay,
 };
+
+// Inner visible width of the 560px dialog's rule input:
+// 560 - 48 (p_6) - 2 (border_1) - 24 (px_3) - 2 (caret width + margin) = 484px.
+const RULE_INPUT_VIEWPORT_WIDTH: f32 = 484.0;
 
 pub(crate) fn render_add_cond_format_dialog(
     app: &Spreadsheet,
+    window: &mut Window,
     cx: &mut Context<Spreadsheet>,
 ) -> impl IntoElement {
     let bg = app.token(TokenKey::PanelBg);
@@ -25,7 +34,60 @@ pub(crate) fn render_add_cond_format_dialog(
     } else {
         "Highlight selected cells when a rule is true."
     };
+    let cursor = app.cf_input_cursor_clamped();
+    let (before_caret, after_caret) = split_rule_input_at_caret(&app.cf_input, cursor);
+    let scroll_x = if app.cf_input.is_empty() {
+        app.cf_input_scroll_x.set(0.0);
+        0.0
+    } else {
+        let shaped = window.text_system().shape_line(
+            app.cf_input.clone().into(),
+            px(14.0),
+            &[TextRun {
+                len: app.cf_input.len(),
+                font: font("IBM Plex Mono"),
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        let caret_x: f32 = shaped.x_for_index(cursor).into();
+        let total_w: f32 = shaped.width.into();
+        let mut scroll = app.cf_input_scroll_x.get();
+        if caret_x < scroll {
+            scroll = caret_x;
+        } else if caret_x > scroll + RULE_INPUT_VIEWPORT_WIDTH {
+            scroll = caret_x - RULE_INPUT_VIEWPORT_WIDTH;
+        }
+        let max_scroll = (total_w - RULE_INPUT_VIEWPORT_WIDTH).max(0.0);
+        scroll = scroll.clamp(0.0, max_scroll);
+        app.cf_input_scroll_x.set(scroll);
+        scroll
+    };
+    let before_caret = before_caret.to_string();
+    let after_caret = after_caret.to_string();
     let empty = app.cf_input.trim().is_empty();
+    let eff = effective_cf_override(app.cf_style.as_ref());
+    let is_bold = eff.bold == Some(true);
+    let is_italic = eff.italic == Some(true);
+    let text_rgba = eff.font_color.flatten();
+    let fill_rgba = eff.background_color.flatten();
+    let open_palette = app.cf_color_popover;
+    let format_row = render_format_row(
+        is_bold,
+        is_italic,
+        text_rgba,
+        fill_rgba,
+        open_palette,
+        input_bg,
+        border,
+        text,
+        muted,
+        accent,
+        cx,
+    );
     let error = app.cf_input_error.clone();
     let range_label = format_range_label(&app.cf_target);
     let example_ref = app
@@ -148,6 +210,7 @@ pub(crate) fn render_add_cond_format_dialog(
                 .child(
                     div()
                         .id("conditional-format-rule-input")
+                        .debug_selector(|| "conditional-format-rule-input".into())
                         .h(px(44.0))
                         .px_3()
                         .bg(input_bg)
@@ -167,15 +230,34 @@ pub(crate) fn render_add_cond_format_dialog(
                         )
                         .child(
                             div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .ml(px(-scroll_x))
                                 .font_family("IBM Plex Mono")
                                 .text_size(px(14.0))
                                 .text_color(text)
-                                .child(app.cf_input.clone()),
+                                .when(!before_caret.is_empty(), |d| {
+                                    d.child(div().whitespace_nowrap().child(before_caret))
+                                })
+                                .child(
+                                    div()
+                                        .id("conditional-format-rule-caret")
+                                        .debug_selector(|| "conditional-format-rule-caret".into())
+                                        .w(px(1.0))
+                                        .h(px(18.0))
+                                        .flex_shrink_0()
+                                        .bg(accent),
+                                )
+                                .when(!after_caret.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "conditional-format-rule-after".into())
+                                            .whitespace_nowrap()
+                                            .child(after_caret),
+                                    )
+                                }),
                         )
-                        .child(div().w(px(1.0)).h(px(18.0)).flex_shrink_0().bg(accent))
                         .when(empty, |d| {
                             d.child(
                                 div()
@@ -193,12 +275,13 @@ pub(crate) fn render_add_cond_format_dialog(
                         .text_color(muted)
                         .whitespace_normal()
                         .child(if editing {
-                            "Separate the formula and style with ->. Relative references start at each range’s top-left cell.".into()
+                            "Enter a formula and choose formatting below, or type -> style. Relative references start at each range’s top-left cell.".into()
                         } else {
-                            format!("Write the formula for {example_ref} (stored address), followed by -> and a style.")
+                            format!("Write a formula for {example_ref} (stored address) and choose formatting below, or type -> style.")
                         }),
                 ),
         )
+        .child(format_row)
         .child(
             div()
                 .flex()
@@ -319,4 +402,405 @@ pub(crate) fn render_add_cond_format_dialog(
         content,
         cx,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_format_row(
+    is_bold: bool,
+    is_italic: bool,
+    text_rgba: Option<[u8; 4]>,
+    fill_rgba: Option<[u8; 4]>,
+    open_palette: Option<ColorTarget>,
+    input_bg: Hsla,
+    border: Hsla,
+    text: Hsla,
+    muted: Hsla,
+    accent: Hsla,
+    cx: &mut Context<Spreadsheet>,
+) -> Div {
+    let preview_fg = text_rgba.map(rgba_to_hsla).unwrap_or(text);
+    let preview_bg = fill_rgba.map(rgba_to_hsla).unwrap_or(input_bg);
+
+    let bold_btn = div()
+        .id("cf-format-bold")
+        .debug_selector(|| "cf-format-bold".into())
+        .h(px(30.0))
+        .px_3()
+        .rounded_md()
+        .border_1()
+        .border_color(if is_bold { accent } else { border })
+        .bg(if is_bold { accent.opacity(0.16) } else { input_bg })
+        .text_size(px(13.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(if is_bold { accent } else { text })
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|s, _, window, cx| {
+                cx.stop_propagation();
+                window.focus(&s.focus_handle, cx);
+                s.cf_toggle_bold(cx);
+            }),
+        )
+        .child("B");
+
+    let text_active = open_palette == Some(ColorTarget::Text);
+    let text_btn = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .id("cf-format-text-color")
+                .debug_selector(|| "cf-format-text-color".into())
+                .h(px(30.0))
+                .px_2p5()
+                .rounded_md()
+                .border_1()
+                .border_color(if text_active { accent } else { border })
+                .bg(input_bg)
+                .text_size(px(12.0))
+                .text_color(text)
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&s.focus_handle, cx);
+                        s.cf_toggle_color_popover(ColorTarget::Text, cx);
+                    }),
+                )
+                .child("Text")
+                .child(render_color_indicator(text_rgba, border, muted)),
+        )
+        .when(text_rgba.is_some(), |d| {
+            d.child(
+                div()
+                    .id("cf-format-text-clear")
+                    .debug_selector(|| "cf-format-text-clear".into())
+                    .h(px(30.0))
+                    .px_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(input_bg)
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&s.focus_handle, cx);
+                            s.cf_set_text_color(None, cx);
+                        }),
+                    )
+                    .child("×"),
+            )
+        });
+
+    let fill_active = open_palette == Some(ColorTarget::Fill);
+    let fill_btn = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .id("cf-format-fill-color")
+                .debug_selector(|| "cf-format-fill-color".into())
+                .h(px(30.0))
+                .px_2p5()
+                .rounded_md()
+                .border_1()
+                .border_color(if fill_active { accent } else { border })
+                .bg(input_bg)
+                .text_size(px(12.0))
+                .text_color(text)
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&s.focus_handle, cx);
+                        s.cf_toggle_color_popover(ColorTarget::Fill, cx);
+                    }),
+                )
+                .child("Fill")
+                .child(render_color_indicator(fill_rgba, border, muted)),
+        )
+        .when(fill_rgba.is_some(), |d| {
+            d.child(
+                div()
+                    .id("cf-format-fill-clear")
+                    .debug_selector(|| "cf-format-fill-clear".into())
+                    .h(px(30.0))
+                    .px_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(input_bg)
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&s.focus_handle, cx);
+                            s.cf_set_fill_color(None, cx);
+                        }),
+                    )
+                    .child("×"),
+            )
+        });
+
+    let preview = div()
+        .id("cf-format-preview")
+        .debug_selector(|| "cf-format-preview".into())
+        .h(px(30.0))
+        .px_3()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(preview_bg)
+        .text_size(px(13.0))
+        .text_color(preview_fg)
+        .font_weight(if is_bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .when(is_italic, |d| d.italic())
+        .flex()
+        .items_center()
+        .child("Aa 123");
+
+    let palette = open_palette.map(|target| {
+        let current = match target {
+            ColorTarget::Text => text_rgba,
+            ColorTarget::Fill => fill_rgba,
+            ColorTarget::Border => None,
+        };
+        render_inline_color_palette(target, current, input_bg, border, text, muted, accent, cx)
+    });
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text)
+                        .child("Format"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child("Sample"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(bold_btn)
+                        .child(text_btn)
+                        .child(fill_btn),
+                )
+                .child(preview),
+        )
+        .when_some(palette, |d, p| d.child(p))
+}
+
+fn render_color_indicator(color: Option<[u8; 4]>, border: Hsla, muted: Hsla) -> Div {
+    match color {
+        Some(rgba) => div()
+            .w(px(14.0))
+            .h(px(14.0))
+            .rounded_sm()
+            .border_1()
+            .border_color(border)
+            .bg(rgba_to_hsla(rgba)),
+        None => div()
+            .w(px(14.0))
+            .h(px(14.0))
+            .rounded_sm()
+            .border_1()
+            .border_color(muted.opacity(0.5))
+            .text_size(px(9.0))
+            .text_color(muted)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child("—"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_color_palette(
+    target: ColorTarget,
+    current: Option<[u8; 4]>,
+    input_bg: Hsla,
+    border: Hsla,
+    text: Hsla,
+    muted: Hsla,
+    accent: Hsla,
+    cx: &mut Context<Spreadsheet>,
+) -> Stateful<Div> {
+    let grid = color_palette::theme_grid();
+    let mut theme_rows: Vec<Div> = Vec::with_capacity(6);
+    for row_idx in 0..6 {
+        let mut row = div().flex().gap(px(3.0));
+        for col_idx in 0..10 {
+            let rgba = grid[row_idx * 10 + col_idx];
+            let selected = current == Some(rgba);
+            let id = format!("cf-color-theme-{row_idx}-{col_idx}");
+            let selector = id.clone();
+            row = row.child(
+                div()
+                    .id(ElementId::Name(id.into()))
+                    .debug_selector(move || selector.clone())
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if selected { accent } else { border })
+                    .bg(rgba_to_hsla(rgba))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&s.focus_handle, cx);
+                            match target {
+                                ColorTarget::Text => s.cf_set_text_color(Some(rgba), cx),
+                                ColorTarget::Fill => s.cf_set_fill_color(Some(rgba), cx),
+                                ColorTarget::Border => {}
+                            }
+                        }),
+                    ),
+            );
+        }
+        theme_rows.push(row);
+    }
+
+    let mut std_row = div().flex().gap(px(3.0));
+    for (idx, &rgba) in STANDARD_COLORS.iter().enumerate() {
+        let selected = current == Some(rgba);
+        let id = format!("cf-color-std-{idx}");
+        let selector = id.clone();
+        std_row = std_row.child(
+            div()
+                .id(ElementId::Name(id.into()))
+                .debug_selector(move || selector.clone())
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded_sm()
+                .border_1()
+                .border_color(if selected { accent } else { border })
+                .bg(rgba_to_hsla(rgba))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, _, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&s.focus_handle, cx);
+                        match target {
+                            ColorTarget::Text => s.cf_set_text_color(Some(rgba), cx),
+                            ColorTarget::Fill => s.cf_set_fill_color(Some(rgba), cx),
+                            ColorTarget::Border => {}
+                        }
+                    }),
+                ),
+        );
+    }
+
+    let clear_label = match target {
+        ColorTarget::Text => "Automatic",
+        ColorTarget::Fill => "No Fill",
+        ColorTarget::Border => "Automatic",
+    };
+
+    div()
+        .id("cf-color-palette")
+        .debug_selector(|| "cf-color-palette".into())
+        .p_2p5()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(input_bg)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text)
+                        .child(target.title()),
+                )
+                .child(
+                    div()
+                        .id("cf-color-clear")
+                        .debug_selector(|| "cf-color-clear".into())
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(border)
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&s.focus_handle, cx);
+                                match target {
+                                    ColorTarget::Text => s.cf_set_text_color(None, cx),
+                                    ColorTarget::Fill => s.cf_set_fill_color(None, cx),
+                                    ColorTarget::Border => {}
+                                }
+                            }),
+                        )
+                        .child(clear_label),
+                ),
+        )
+        .child(std_row)
+        .child(div().flex().flex_col().gap(px(2.0)).children(theme_rows))
 }

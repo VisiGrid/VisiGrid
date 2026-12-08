@@ -82,7 +82,7 @@ impl Spreadsheet {
             cx.notify();
             return;
         }
-        let (at_view, count) = insert_target(Axis::Row, self.selection_range(), self.view_state.selected);
+        let (at_view, count) = insert_target(Axis::Row, self.selection_range(), self.view_state.active_cell());
         let data_row = self.view_to_data(at_view, cx);
         self.insert_rows(data_row, count, cx);
     }
@@ -97,7 +97,7 @@ impl Spreadsheet {
             cx.notify();
             return;
         }
-        let (at_col, count) = insert_target(Axis::Col, self.selection_range(), self.view_state.selected);
+        let (at_col, count) = insert_target(Axis::Col, self.selection_range(), self.view_state.active_cell());
         self.insert_cols(at_col, count, cx);
     }
 
@@ -151,6 +151,7 @@ impl Spreadsheet {
 
     /// Insert rows at position with undo support
     pub(crate) fn insert_rows(&mut self, at_row: usize, count: usize, cx: &mut Context<Self>) {
+        self.sync_limited_grid(cx);
         if crate::table_filter_ui::has_table_criteria(self.wb(cx)) || self.wb(cx).tables().any(|(_, t)| t.totals.is_some()) {
             self.apply_table_structure(
                 vec![visigrid_engine::workbook::StructureStep {
@@ -236,6 +237,7 @@ impl Spreadsheet {
         });
 
         self.bump_cells_rev();
+        self.adjust_grid_structure(sheet_index, Axis::Row, count, false, cx);
         self.is_modified = true;
         self.status_message = Some(format!("Inserted {} row(s)", count));
         cx.notify();
@@ -243,6 +245,7 @@ impl Spreadsheet {
 
     /// Delete rows at position with undo support
     pub(crate) fn delete_rows(&mut self, at_row: usize, count: usize, cx: &mut Context<Self>) {
+        self.sync_limited_grid(cx);
         if crate::table_filter_ui::has_table_criteria(self.wb(cx)) || self.wb(cx).tables().any(|(_, t)| t.totals.is_some()) {
             self.apply_table_structure(
                 vec![visigrid_engine::workbook::StructureStep {
@@ -344,11 +347,11 @@ impl Spreadsheet {
         // Maintain full-row selection at the same position (Excel behavior):
         // after deleting rows 3-5, the selection highlights rows 3-5 (now shifted-up data)
         let sel_row = at_row.min(NUM_ROWS - 1);
-        self.view_state.selected = (sel_row, 0);
-        self.view_state.selection_end = Some(((sel_row + count - 1).min(NUM_ROWS - 1), NUM_COLS - 1));
+        self.view_state.set_range((sel_row, 0), ((sel_row + count - 1).min(NUM_ROWS - 1), NUM_COLS - 1));
         self.view_state.additional_selections.clear();
 
         self.bump_cells_rev();
+        self.adjust_grid_structure(sheet_index, Axis::Row, count, true, cx);
         self.is_modified = true;
         self.status_message = Some(format!("Deleted {} row(s)", count));
         cx.notify();
@@ -356,6 +359,7 @@ impl Spreadsheet {
 
     /// Insert columns at position with undo support
     pub(crate) fn insert_cols(&mut self, at_col: usize, count: usize, cx: &mut Context<Self>) {
+        self.sync_limited_grid(cx);
         if crate::table_filter_ui::has_table_criteria(self.wb(cx)) || self.wb(cx).tables().any(|(_, t)| t.totals.is_some()) {
             self.apply_table_structure(
                 vec![visigrid_engine::workbook::StructureStep {
@@ -417,6 +421,7 @@ impl Spreadsheet {
         });
 
         self.bump_cells_rev();
+        self.adjust_grid_structure(sheet_index, Axis::Col, count, false, cx);
         self.is_modified = true;
         self.status_message = Some(format!("Inserted {} column(s)", count));
         cx.notify();
@@ -424,6 +429,7 @@ impl Spreadsheet {
 
     /// Delete columns at position with undo support
     pub(crate) fn delete_cols(&mut self, at_col: usize, count: usize, cx: &mut Context<Self>) {
+        self.sync_limited_grid(cx);
         if crate::table_filter_ui::has_table_criteria(self.wb(cx)) || self.wb(cx).tables().any(|(_, t)| t.totals.is_some()) {
             self.apply_table_structure(
                 vec![visigrid_engine::workbook::StructureStep {
@@ -501,11 +507,11 @@ impl Spreadsheet {
         // Maintain full-column selection at the same position (Excel behavior):
         // after deleting cols C-E, the selection highlights cols C-E (now shifted-left data)
         let sel_col = at_col.min(NUM_COLS - 1);
-        self.view_state.selected = (0, sel_col);
-        self.view_state.selection_end = Some((NUM_ROWS - 1, (sel_col + count - 1).min(NUM_COLS - 1)));
+        self.view_state.set_range((0, sel_col), (NUM_ROWS - 1, (sel_col + count - 1).min(NUM_COLS - 1)));
         self.view_state.additional_selections.clear();
 
         self.bump_cells_rev();
+        self.adjust_grid_structure(sheet_index, Axis::Col, count, true, cx);
         self.is_modified = true;
         self.status_message = Some(format!("Deleted {} column(s)", count));
         cx.notify();

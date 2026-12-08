@@ -270,6 +270,7 @@ impl Spreadsheet {
             cx.notify();
             return false;
         }
+        self.sync_limited_grid(cx);
         let index = self.sheet_index(cx);
         let id = self.sheet(cx).id;
         let before = self.structure_layout(id);
@@ -322,6 +323,7 @@ impl Spreadsheet {
             .update(cx, |wb, _| wb.restore_snapshot_monotonic(&candidate));
         self.install_structure_layout(id, &history.after);
         self.finish_table_structure(index, first.axis, count, cx);
+        self.adjust_grid_structure(index, first.axis, count, first.delete, cx);
         self
             .record_named_range_action(cx, UndoAction::TableStructureChanged {
                 sheet_index: index,
@@ -349,7 +351,7 @@ impl Spreadsheet {
         if !self.table_view_installed {
             self.row_view = RowView::new(NUM_ROWS.min(self.sheet(cx).rows));
         }
-        let old = self.view_state.selected;
+        let old = self.view_state.active_cell();
         let row = self
             .row_view
             .visible_rows()
@@ -366,14 +368,14 @@ impl Spreadsheet {
                 .copied()
                 .unwrap_or_else(|| self.row_view.visible_rows().last().copied().unwrap_or(row));
             self.view_state.select_cell(row, 0);
-            self.view_state.selection_end = Some((last, NUM_COLS - 1));
+            self.view_state.set_selection_end(Some((last, NUM_COLS - 1)));
         } else {
             let col = old.1.min(NUM_COLS - 1);
             self.view_state.select_cell(0, col);
-            self.view_state.selection_end = Some((
+            self.view_state.set_selection_end(Some((
                 NUM_ROWS - 1,
                 (col + count.saturating_sub(1)).min(NUM_COLS - 1),
-            ));
+            )));
         }
 
         self.table_filter_dropdown = None;
@@ -417,6 +419,7 @@ impl Spreadsheet {
                     self.finish_table_structure(
                         index, first.axis, history.commit.steps.iter().map(|s| s.count).sum(), cx,
                     );
+                    self.adjust_grid_structure(index, first.axis, history.commit.steps.iter().map(|s| s.count).sum(), first.delete != undo, cx);
                 } else {
                     // Visibility changes share guarded workbook/layout history,
                     // but do not insert/delete rows or replace the selection.
