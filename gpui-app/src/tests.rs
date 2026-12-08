@@ -1885,7 +1885,7 @@ fn test_keybinding_maps_ctrl_n_to_new_window() {
     // Instead, this test validates the source code pattern.
     //
     // The keybinding registration in keybindings.rs should contain:
-    //   KeyBinding::new(&kb(m, "n"), NewWindow, Some("Spreadsheet"))
+    //   KeyBinding::new(kb(m, "n"), NewWindow, Some("Spreadsheet"))
     //
     // This test serves as documentation that:
     // 1. Ctrl+N (or Cmd+N on macOS) is bound to NewWindow
@@ -3055,8 +3055,12 @@ fn review_mode_workbook_mutators_are_guarded() {
 
     let app = include_str!("app.rs");
     for function in [
-        "record_col_width_change",
-        "record_row_height_change",
+        "begin_col_resize",
+        "update_col_resize",
+        "finish_col_resize",
+        "begin_row_resize",
+        "update_row_resize",
+        "finish_row_resize",
         "fit_selection_columns",
         "auto_fit_row_height",
         "auto_fit_selected_row_heights",

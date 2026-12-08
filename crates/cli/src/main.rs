@@ -138,6 +138,9 @@ Examples:
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
 
+        #[command(flatten)]
+        encryption: XlsxEncryption,
+
         /// Sheet name for multi-sheet files
         #[arg(long)]
         sheet: Option<String>,
@@ -1439,6 +1442,9 @@ Examples:
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
 
+        #[command(flatten)]
+        encryption: XlsxEncryption,
+
         /// Also write the run report as JSON to this file
         #[arg(long)]
         report: Option<PathBuf>,
@@ -1875,7 +1881,7 @@ fn row_matches(
     skip_counts: &mut [usize],
 ) -> bool {
     for (i, cond) in conditions.iter().enumerate() {
-        let cell = sheet.get_display(row, cond.col);
+        let cell = sheet.get_exact_display(row, cond.col);
         let matches = match cond.op {
             WhereOp::Contains => cell.to_lowercase().contains(&cond.value.to_lowercase()),
             WhereOp::Lt => {
@@ -1994,8 +2000,8 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some(Commands::ListFunctions) => cmd_list_functions(),
-        Some(Commands::Recipe(RecipeCommands::Run { recipe, source, output, report, quiet })) => {
-            recipe_cmd::cmd_recipe_run(recipe, source, output, report, quiet)
+        Some(Commands::Recipe(RecipeCommands::Run { recipe, source, output, report, quiet, encryption })) => {
+            recipe_cmd::cmd_recipe_run(recipe, source, output, report, quiet, encryption)
         }
         Some(Commands::Visibooks(VisibooksCommands::Key { server, delete })) => visibooks_cmd::cmd_key(server, delete),
         Some(Commands::Visibooks(VisibooksCommands::Entities { server })) => visibooks_cmd::cmd_entities(server),
@@ -2016,11 +2022,12 @@ fn main() -> ExitCode {
             parquet_plan,
             text_column,
             banded,
+            encryption,
             quiet,
             csv,
         }) => {
             csv.to_options(delimiter).and_then(|csv| {
-                cmd_convert(input, from, to, output, sheet, delimiter, headers, where_clauses, select_args, rename, quiet, &csv, parquet_plan, text_column, banded)
+                cmd_convert(input, from, to, output, sheet, delimiter, headers, where_clauses, select_args, rename, quiet, &csv, parquet_plan, text_column, banded, encryption)
             })
         }
         Some(Commands::Calc {
@@ -2557,7 +2564,7 @@ fn cmd_calc(
     if let visigrid_engine::formula::eval::EvalResult::Array(ref array) = evaluated {
         sheet.place_spill(formula_row, formula_col, array);
     }
-    let result = sheet.get_display(formula_row, formula_col);
+    let result = sheet.get_exact_display(formula_row, formula_col);
 
     // Check for error tokens
     if result.starts_with('#') {
@@ -2679,7 +2686,7 @@ fn detect_spill(sheet: &visigrid_engine::sheet::Sheet, start_row: usize, start_c
     // This is a heuristic - the engine doesn't explicitly mark spill boundaries
 
     // First check if the formula cell itself has a value
-    let first_val = sheet.get_display(start_row, start_col);
+    let first_val = sheet.get_exact_display(start_row, start_col);
     if first_val.is_empty() {
         return None;
     }
@@ -2687,7 +2694,7 @@ fn detect_spill(sheet: &visigrid_engine::sheet::Sheet, start_row: usize, start_c
     // Scan right to find width
     let mut width = 1;
     for col in (start_col + 1)..sheet.cols {
-        let val = sheet.get_display(start_row, col);
+        let val = sheet.get_exact_display(start_row, col);
         if val.is_empty() {
             break;
         }
@@ -2700,7 +2707,7 @@ fn detect_spill(sheet: &visigrid_engine::sheet::Sheet, start_row: usize, start_c
         // Check if this row has values in all columns of the spill
         let mut row_has_values = false;
         for col in start_col..(start_col + width) {
-            if !sheet.get_display(row, col).is_empty() {
+            if !sheet.get_exact_display(row, col).is_empty() {
                 row_has_values = true;
                 break;
             }
@@ -2725,7 +2732,7 @@ fn format_spill_csv(
 
     for r in 0..rows {
         for c in 0..cols {
-            let val = sheet.get_display(start_row + r, start_col + c);
+            let val = sheet.get_exact_display(start_row + r, start_col + c);
             // RFC 4180 quoting
             let needs_quote = val.contains(',') || val.contains('"') || val.contains('\n');
             if needs_quote {
@@ -2757,7 +2764,7 @@ fn format_spill_json(
     for r in 0..rows {
         let mut row_vec: Vec<serde_json::Value> = Vec::new();
         for c in 0..cols {
-            let val = sheet.get_display(start_row + r, start_col + c);
+            let val = sheet.get_exact_display(start_row + r, start_col + c);
             // Try to parse as number, otherwise string
             if let Ok(n) = val.parse::<f64>() {
                 row_vec.push(serde_json::json!(n));
@@ -2888,7 +2895,7 @@ fn cmd_diff(
         let p = left_path.as_ref().unwrap();
         let fmt = infer_format(p)?;
         let label = p.display().to_string();
-        (read_file(p, fmt, &diff_csv, None)?, label)
+        (read_file(p, fmt, &diff_csv, None, &mut Default::default())?, label)
     };
 
     let (right_sheet, right_label) = if right_is_stdin {
@@ -2898,7 +2905,7 @@ fn cmd_diff(
         let p = right_path.as_ref().unwrap();
         let fmt = infer_format(p)?;
         let label = p.display().to_string();
-        (read_file(p, fmt, &diff_csv, None)?, label)
+        (read_file(p, fmt, &diff_csv, None, &mut Default::default())?, label)
     };
 
     let (left_bounds_rows, left_bounds_cols) = get_data_bounds(&left_sheet);
@@ -3333,15 +3340,15 @@ fn extract_data_rows(
             continue;
         }
 
-        let key_raw = diff::build_composite_key(&options.key_cols, |col| sheet.get_display(r, col));
+        let key_raw = diff::build_composite_key(&options.key_cols, |col| sheet.get_exact_display(r, col));
         let key_norm = diff::build_composite_key(&options.key_cols, |col| {
-            diff::apply_key_transform(&sheet.get_display(r, col), options.key_transform)
+            diff::apply_key_transform(&sheet.get_exact_display(r, col), options.key_transform)
         });
 
         let mut values = HashMap::new();
         for (c, header) in headers.iter().enumerate() {
             if c < bounds_cols {
-                values.insert(header.clone(), sheet.get_display(r, c));
+                values.insert(header.clone(), sheet.get_exact_display(r, c));
             }
         }
 
@@ -5495,7 +5502,7 @@ fn cmd_sheet_inspect(
         }
         InspectFormat::Xlsx => {
             let opts = visigrid_io::xlsx::ImportOptions { values_only: true, ..Default::default() };
-            let (wb, result) = visigrid_io::xlsx::import_with_options(&file, &opts)
+            let (wb, result) = util::import_xlsx_cli(&file, opts)
                 .map_err(|e| CliError::io(format!("failed to load {}: {}", file.display(), e)))?;
             let mut notes = vec![];
             if result.formulas_imported > 0 {
@@ -5791,7 +5798,7 @@ fn cmd_sheet_inspect(
         for ((row, col), cell) in sheet.cells_iter() {
             let raw_str = cell.value().raw_display();
             if raw_str.is_empty() { continue; }
-            let display = sheet.get_display(row, col);
+            let display = sheet.get_exact_display(row, col);
             let value_type = if is_native {
                 classify_value_type(&raw_str, &sheet.get_computed_value(row, col))
             } else {
@@ -5890,7 +5897,7 @@ fn cmd_sheet_inspect(
             for (row, col) in populated {
                 let raw = sheet.get_raw(row, col);
                 if raw.is_empty() { continue; }
-                let display = sheet.get_display(row, col);
+                let display = sheet.get_exact_display(row, col);
                 let value_type = if is_native {
                     classify_value_type(&raw, &sheet.get_computed_value(row, col))
                 } else {
@@ -5939,7 +5946,7 @@ fn cmd_sheet_inspect(
         } else if start_row == end_row && start_col == end_col {
             // Single cell (dense)
             let raw = sheet.get_raw(start_row, start_col);
-            let display = sheet.get_display(start_row, start_col);
+            let display = sheet.get_exact_display(start_row, start_col);
 
             if value_only {
                 println!("{}", display);
@@ -6002,7 +6009,7 @@ fn cmd_sheet_inspect(
             for row in start_row..=end_row {
                 for col in start_col..=end_col {
                     let raw = sheet.get_raw(row, col);
-                    let display = sheet.get_display(row, col);
+                    let display = sheet.get_exact_display(row, col);
 
                     let value_type = if is_native {
                         classify_value_type(&raw, &sheet.get_computed_value(row, col))
@@ -6066,12 +6073,10 @@ fn classify_value_type(raw: &str, value: &visigrid_engine::formula::eval::Value)
 ///   0 - Verified (fingerprint matches)
 ///   1 - Drifted or Unverified
 fn cmd_sheet_verify(file: PathBuf, fingerprint_arg: Option<String>) -> Result<(), CliError> {
-    use visigrid_io::native::{compute_semantic_fingerprint, load_semantic_verification, load_workbook};
+    use visigrid_io::native::{compute_semantic_fingerprint, load_cell_metadata, load_semantic_verification, load_workbook};
 
     let workbook = load_workbook(&file)
         .map_err(|e| CliError::io(format!("failed to load {}: {}", file.display(), e)))?;
-
-    let current = compute_semantic_fingerprint(&workbook);
 
     // Get expected fingerprint: from arg or from file metadata
     let (expected, label) = if let Some(fp) = fingerprint_arg {
@@ -6079,6 +6084,26 @@ fn cmd_sheet_verify(file: PathBuf, fingerprint_arg: Option<String>) -> Result<()
     } else {
         let verification = load_semantic_verification(&file).unwrap_or_default();
         (verification.fingerprint, verification.label)
+    };
+
+    // `sheet fingerprint` and `sheet apply` print the v1 build fingerprint, while
+    // stamps record the v2 semantic one. Compare against whichever the caller gave,
+    // so `verify --fingerprint "$(vgrid sheet fingerprint f.sheet)"` round-trips.
+    // Build fingerprints are compared parsed, so the legacy `len:hash` form and
+    // upper-case hex match the `v1:` string `sheet fingerprint` prints.
+    let expected_build = expected.as_deref()
+        .filter(|fp| !fp.starts_with("v2:"))
+        .and_then(replay::ReplayFingerprint::parse);
+    let (current, matches) = if let Some(expected_build) = &expected_build {
+        let metadata = load_cell_metadata(&file)
+            .map_err(|e| CliError::io(format!("failed to load metadata: {}", e)))?;
+        let current = sheet_ops::compute_sheet_fingerprint_with_meta(&workbook, &metadata);
+        let matches = &current == expected_build;
+        (current.to_string(), matches)
+    } else {
+        let current = compute_semantic_fingerprint(&workbook);
+        let matches = expected.as_deref() == Some(current.as_str());
+        (current, matches)
     };
 
     match expected {
@@ -6090,7 +6115,7 @@ fn cmd_sheet_verify(file: PathBuf, fingerprint_arg: Option<String>) -> Result<()
             eprintln!("  Current: {}", current);
             Err(CliError { code: EXIT_ERROR, message: "unverified".to_string(), hint: None })
         }
-        Some(expected_fp) if expected_fp == current => {
+        Some(_) if matches => {
             // Verified
             println!("Status: Verified ✓");
             if let Some(lbl) = label {
@@ -6280,7 +6305,7 @@ fn cmd_sheet_import(
             format_str = "xlsx";
             let values_only = !matches!(formulas, FormulaPolicy::Recalc);
             let opts = visigrid_io::xlsx::ImportOptions { values_only, ..Default::default() };
-            visigrid_io::xlsx::import_with_options(&source, &opts)
+            util::import_xlsx_cli(&source, opts)
                 .map_err(|e| CliError::io(format!("failed to load {}: {}", source.display(), e)))?
         }
         InspectFormat::Csv => {

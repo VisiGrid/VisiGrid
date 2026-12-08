@@ -8,6 +8,47 @@ pub(crate) fn handle_key_down(
     window: &mut Window,
     cx: &mut Context<Spreadsheet>,
 ) {
+    if let Some(prompt) = &mut this.excel_export_prompt {
+        let choice = prompt.focused;
+        let count = crate::file_ops::EXCEL_EXPORT_CHOICES.len();
+        match event.keystroke.key.as_str() {
+            "escape" => this.finish_excel_export_prompt(crate::file_ops::EXCEL_EXPORT_CANCEL, cx),
+            "enter" | "space" => this.finish_excel_export_prompt(choice, cx),
+            "tab" | "right" | "left" => {
+                let previous = event.keystroke.key == "left" || event.keystroke.modifiers.shift;
+                prompt.focused = (choice + if previous { count - 1 } else { 1 }) % count;
+                cx.notify();
+            }
+            _ => {}
+        }
+        cx.stop_propagation();
+        return;
+    }
+    if this.excel_new_password.is_some() {
+        let modifiers = &event.keystroke.modifiers;
+        match event.keystroke.key.as_str() {
+            "escape" => this.cancel_new_excel_password(cx),
+            "enter" => this.confirm_new_excel_password(cx),
+            "tab" => this.new_excel_password_switch_field(cx),
+            "backspace" => this.new_excel_password_backspace(cx),
+            _ if !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                if let Some(key_char) = &event.keystroke.key_char {
+                    let text: String = key_char.chars().filter(|c| !c.is_control()).collect();
+                    if !text.is_empty() {
+                        this.new_excel_password_insert(&text, cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.stop_propagation();
+        return;
+    }
+    if this.count_dialog.is_some() {
+        this.count_dialog_key(event, cx);
+        cx.stop_propagation();
+        return;
+    }
     if this.rewind_confirm.visible {
         if event.keystroke.key == "escape" { this.cancel_rewind(cx); }
         cx.stop_propagation();
@@ -605,6 +646,35 @@ pub(crate) fn handle_key_down(
         }
     }
 
+    // Keyboard Shortcuts window: type to search, arrows and page keys scroll
+    if this.mode == Mode::Shortcuts {
+        match event.keystroke.key.as_str() {
+            "escape" => { this.hide_shortcuts(cx); return; }
+            "up" => { this.shortcuts_scroll_rows(-1.0, cx); return; }
+            "down" => { this.shortcuts_scroll_rows(1.0, cx); return; }
+            "pageup" => { this.shortcuts_scroll_rows(-12.0, cx); return; }
+            "pagedown" => { this.shortcuts_scroll_rows(12.0, cx); return; }
+            "backspace" => { this.shortcuts_backspace(cx); return; }
+            "enter" => return,
+            "tab" => {
+                this.shortcuts_step_section(if event.keystroke.modifiers.shift { -1 } else { 1 }, cx);
+                return;
+            }
+            _ => {}
+        }
+        if let Some(key_char) = &event.keystroke.key_char {
+            if !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.platform
+            {
+                for c in key_char.chars() {
+                    this.shortcuts_insert_char(c, cx);
+                }
+                return;
+            }
+        }
+    }
+
     // Handle Rename Symbol mode
     if this.mode == Mode::RenameSymbol {
         match event.keystroke.key.as_str() {
@@ -650,6 +720,14 @@ pub(crate) fn handle_key_down(
             }
             "backspace" => {
                 this.cf_input_backspace(cx);
+                return;
+            }
+            "left" => {
+                this.cf_input_cursor_left(cx);
+                return;
+            }
+            "right" => {
+                this.cf_input_cursor_right(cx);
                 return;
             }
             _ => {}
@@ -999,6 +1077,20 @@ pub(crate) fn handle_key_down(
         }
     }
 
+    // Handle PasswordPrompt mode
+    if this.mode == Mode::PasswordPrompt {
+        if event.keystroke.key == "enter" {
+            this.confirm_password_prompt(cx);
+            return;
+        } else if event.keystroke.key == "escape" {
+            this.cancel_password_prompt(cx);
+            return;
+        } else if event.keystroke.key == "backspace" {
+            this.password_prompt_backspace(cx);
+            return;
+        }
+    }
+
     // Handle GoTo mode
     if this.mode == Mode::GoTo {
         if event.keystroke.key == "enter" {
@@ -1070,6 +1162,11 @@ pub(crate) fn handle_key_down(
 
     if !printable_chars.is_empty() {
         match this.mode {
+            Mode::PasswordPrompt => {
+                for c in printable_chars.chars() {
+                    this.password_prompt_insert_char(c, cx);
+                }
+            }
             Mode::GoTo => {
                 for c in printable_chars.chars() {
                     this.goto_insert_char(c, cx);

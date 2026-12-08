@@ -67,6 +67,10 @@ pub fn render_column_headers(app: &Spreadsheet, cx: &mut Context<Spreadsheet>) -
         .flex_shrink_0()
         .h(px(metrics.header_h))  // Scaled header height
         .bg(header_bg)
+        .when(app.limited_grid.enabled, |d| {
+            let end = panes.frozen.iter().chain(&panes.body).map(|s| s.offset + s.size).fold(0.0_f32, f32::max);
+            d.w(px(metrics.header_w + end))
+        })
         // Corner cell - click to select all
         .child(
             div()
@@ -155,10 +159,10 @@ fn render_column_header(
     let header_active_text = app.token(TokenKey::HeaderActiveText);
     let accent = app.token(TokenKey::Accent);
     let selection_bg = app.token(TokenKey::SelectionBg);
-    let active_data_row = app.view_to_data(app.view_state.selected.0, cx);
+    let active_data_row = app.view_to_data(app.view_state.active_cell().0, cx);
     let review_focus_selected = app.review_mode.as_ref().is_some_and(|state| {
-        state.focused_cell() == Some((active_data_row, app.view_state.selected.1))
-            && app.view_state.selected.1 == col
+        state.focused_cell() == Some((active_data_row, app.view_state.active_cell().1))
+            && app.view_state.active_cell().1 == col
     });
     let proposal = review_proposal_color(app);
 
@@ -280,17 +284,7 @@ fn render_column_header(
                         this.auto_fit_selected_col_widths(col, Some(window), cx);
                     } else {
                         // Start resize drag
-                        this.resizing_col = Some(col);
-                        let x: f32 = event.position.x.into();
-                        this.resize_start_pos = x;
-                        this.resize_start_size = this.col_width(col);
-                        // Capture original map value for history (None = was default)
-                        let sheet_id = this.cached_sheet_id();
-                        this.resize_start_original = this.col_widths
-                            .get(&sheet_id)
-                            .and_then(|m| m.get(&col))
-                            .copied();
-                        cx.notify();
+                        this.begin_col_resize(col, event.position.x.into(), cx);
                     }
                 }))
         )
@@ -311,8 +305,8 @@ pub fn render_row_header(app: &Spreadsheet, row: usize, cx: &mut Context<Spreads
     let is_filtered = app.row_view.is_filtered();
     let data_row = if is_filtered || app.table_view_installed { app.view_to_data(row, cx) } else { row };
     let review_focus_selected = app.review_mode.as_ref().is_some_and(|state| {
-        state.focused_cell() == Some((data_row, app.view_state.selected.1))
-            && app.view_state.selected.0 == row
+        state.focused_cell() == Some((data_row, app.view_state.active_cell().1))
+            && app.view_state.active_cell().0 == row
     });
     let proposal = review_proposal_color(app);
 
@@ -415,17 +409,7 @@ pub fn render_row_header(app: &Spreadsheet, row: usize, cx: &mut Context<Spreads
                         this.auto_fit_selected_row_heights(row, cx);
                     } else {
                         // Start resize drag
-                        this.resizing_row = Some(row);
-                        let y: f32 = event.position.y.into();
-                        this.resize_start_pos = y;
-                        this.resize_start_size = this.row_height(row);
-                        // Capture original map value for history (None = was default)
-                        let sheet_id = this.cached_sheet_id();
-                        this.resize_start_original = this.row_heights
-                            .get(&sheet_id)
-                            .and_then(|m| m.get(&row))
-                            .copied();
-                        cx.notify();
+                        this.begin_row_resize(row, event.position.y.into(), cx);
                     }
                 }))
         )

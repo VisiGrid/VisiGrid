@@ -73,6 +73,7 @@ pub(crate) fn bind(
                 Mode::Command => this.palette_up(cx),
                 Mode::FontPicker => this.font_picker_up(cx),
                 Mode::ThemePicker => this.theme_picker_up(cx),
+                Mode::Shortcuts => this.shortcuts_scroll_rows(-1.0, cx),
                 Mode::CloudOpen => this.cloud_picker_up(cx),
                 Mode::PasteSpecial => this.paste_special_up(cx),
                 // Edit mode: commit-on-arrow (fast data entry, Excel-like)
@@ -152,6 +153,7 @@ pub(crate) fn bind(
                 Mode::Command => this.palette_down(cx),
                 Mode::FontPicker => this.font_picker_down(cx),
                 Mode::ThemePicker => this.theme_picker_down(cx),
+                Mode::Shortcuts => this.shortcuts_scroll_rows(1.0, cx),
                 Mode::CloudOpen => this.cloud_picker_down(cx),
                 Mode::PasteSpecial => this.paste_special_down(cx),
                 // Edit mode: commit-on-arrow (fast data entry, Excel-like)
@@ -188,11 +190,16 @@ pub(crate) fn bind(
             }
             // Modal modes: capture arrow keys, don't leak to grid
             // List-only modals (no text input): arrows are no-op for left/right
-            if matches!(this.mode, Mode::ThemePicker | Mode::FontPicker) {
+            if matches!(this.mode, Mode::ThemePicker | Mode::FontPicker | Mode::Shortcuts) {
                 return;  // No horizontal navigation in vertical lists
             }
+            // Add Conditional Format rule field: move caret left
+            if this.mode == Mode::AddCondFormat {
+                this.cf_input_cursor_left(cx);
+                return;
+            }
             // Text input modals: move cursor left in the input field
-            if matches!(this.mode, Mode::Command | Mode::GoTo | Mode::Find |
+            if matches!(this.mode, Mode::Command | Mode::GoTo | Mode::PasswordPrompt | Mode::Find |
                 Mode::RenameSymbol | Mode::CreateNamedRange | Mode::EditDescription |
                 Mode::ExtractNamedRange | Mode::License) {
                 // These modes handle cursor movement in their on_key_down handlers
@@ -251,11 +258,16 @@ pub(crate) fn bind(
             }
             // Modal modes: capture arrow keys, don't leak to grid
             // List-only modals (no text input): arrows are no-op for left/right
-            if matches!(this.mode, Mode::ThemePicker | Mode::FontPicker) {
+            if matches!(this.mode, Mode::ThemePicker | Mode::FontPicker | Mode::Shortcuts) {
                 return;  // No horizontal navigation in vertical lists
             }
+            // Add Conditional Format rule field: move caret right
+            if this.mode == Mode::AddCondFormat {
+                this.cf_input_cursor_right(cx);
+                return;
+            }
             // Text input modals: move cursor right in the input field
-            if matches!(this.mode, Mode::Command | Mode::GoTo | Mode::Find |
+            if matches!(this.mode, Mode::Command | Mode::GoTo | Mode::PasswordPrompt | Mode::Find |
                 Mode::RenameSymbol | Mode::CreateNamedRange | Mode::EditDescription |
                 Mode::ExtractNamedRange | Mode::License) {
                 // These modes handle cursor movement in their on_key_down handlers
@@ -372,7 +384,7 @@ pub(crate) fn bind(
         }))
         .on_action(cx.listener(|this, _: &MoveToStart, _, cx| {
             if this.mode.is_overlay() { return; }
-            this.view_state.selected = (0, 0);
+            this.view_state.set_single_cell((0, 0));
             this.view_state.scroll_row = this.view_state.frozen_rows;
             this.view_state.scroll_col = this.view_state.frozen_cols;
             cx.notify();
@@ -381,12 +393,12 @@ pub(crate) fn bind(
             if this.mode.is_overlay() { return; }
             // Excel behavior: Ctrl+End goes to the last used cell, not sheet edge
             let (max_row, max_col) = this.sheet(cx).data_extent();
-            this.view_state.selected = (max_row, max_col);
-            this.view_state.selection_end = None;
+            this.view_state.set_single_cell((max_row, max_col));
             this.ensure_visible(cx);
         }))
         .on_action(cx.listener(|this, _: &PageUp, window, cx| {
             if this.mode == Mode::ExportPdf { this.pdf_preview_page(-1, cx); return; }
+            if this.mode == Mode::Shortcuts { this.shortcuts_scroll_rows(-12.0, cx); return; }
             if this.guard_terminal_focus(window, cx, "PageUp") { return; }
             // Validation dropdown takes priority
             if this.is_validation_dropdown_open() {
@@ -402,6 +414,7 @@ pub(crate) fn bind(
         }))
         .on_action(cx.listener(|this, _: &PageDown, window, cx| {
             if this.mode == Mode::ExportPdf { this.pdf_preview_page(1, cx); return; }
+            if this.mode == Mode::Shortcuts { this.shortcuts_scroll_rows(12.0, cx); return; }
             if this.guard_terminal_focus(window, cx, "PageDown") { return; }
             // Validation dropdown takes priority
             if this.is_validation_dropdown_open() {
@@ -616,13 +629,13 @@ pub(crate) fn bind(
         }))
         .on_action(cx.listener(|this, _: &SelectRow, _, cx| {
             if !this.mode.is_editing() {
-                let row = this.view_state.selected.0;
+                let row = this.view_state.active_cell().0;
                 this.select_row(row, false, cx);
             }
         }))
         .on_action(cx.listener(|this, _: &SelectColumn, _, cx| {
             if !this.mode.is_editing() {
-                let col = this.view_state.selected.1;
+                let col = this.view_state.active_cell().1;
                 this.select_col(col, false, cx);
             }
         }))
@@ -664,7 +677,7 @@ pub(crate) fn bind(
                 }
             }
             // Fall back to cell references
-            let (row, col) = this.view_state.selected;
+            let (row, col) = this.view_state.active_cell();
             this.show_references(row, col, cx);
         }))
         .on_action(cx.listener(|this, _: &GoToPrecedents, _, cx| {
@@ -676,7 +689,7 @@ pub(crate) fn bind(
                 }
             }
             // Fall back to cell precedents
-            let (row, col) = this.view_state.selected;
+            let (row, col) = this.view_state.active_cell();
             this.show_precedents(row, col, cx);
         }))
         .on_action(cx.listener(|this, _: &RenameSymbol, _, cx| {

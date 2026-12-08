@@ -45,6 +45,9 @@ pub(crate) fn bind(
         .on_action(cx.listener(|this, _: &ExportXlsx, _, cx| {
             this.export_xlsx(cx);
         }))
+        .on_action(cx.listener(|this, _: &ExportXlsxWithPassword, _, cx| {
+            this.export_xlsx_with_password(cx);
+        }))
         .on_action(cx.listener(|this, _: &ExportProvenance, _, cx| {
             this.export_provenance(cx);
         }))
@@ -111,7 +114,7 @@ pub(crate) fn bind(
             this.show_analyze(cx);
         }))
         .on_action(cx.listener(|this, _: &OpenValidationDropdown, _, cx| {
-            let (row, col) = this.view_state.selected;
+            let (row, col) = this.view_state.active_cell();
             if let Some(id) = this.table_header_button(this.row_view.view_to_data(row), col, cx) {
                 let rect = this.cell_rect(row, col);
                 let origin = this.grid_layout.grid_body_origin;
@@ -141,6 +144,8 @@ pub(crate) fn bind(
         .on_action(cx.listener(|this, _: &ToggleFormulaView, _, cx| {
             this.toggle_show_formulas(cx);
         }))
+        .on_action(cx.listener(|this, _: &ToggleLimitedGrid, _, cx| { this.toggle_limited_grid(cx); }))
+        .on_action(cx.listener(|this, _: &ShrinkGridToData, _, cx| { this.shrink_grid_to_data(cx); }))
         .on_action(cx.listener(|this, _: &ToggleGridlines, _, cx| {
             this.toggle_gridlines(cx);
         }))
@@ -560,6 +565,9 @@ pub(crate) fn bind(
         .on_action(cx.listener(|this, _: &ShowPreferences, _, cx| {
             this.show_preferences(cx);
         }))
+        .on_action(cx.listener(|this, _: &ShowKeyboardShortcuts, _, cx| {
+            this.show_shortcuts(cx);
+        }))
         .on_action(cx.listener(|this, _: &OpenKeybindings, _, cx| {
             this.open_keybindings(cx);
         }))
@@ -658,6 +666,12 @@ pub(crate) fn bind(
         // Sheet navigation
         .on_action(cx.listener(|this, _: &NextSheet, _, cx| {
             this.next_sheet(cx);
+        }))
+        .on_action(cx.listener(|this, _: &MoveSheetLeft, _, cx| {
+            this.move_active_sheet_by(-1, cx);
+        }))
+        .on_action(cx.listener(|this, _: &MoveSheetRight, _, cx| {
+            this.move_active_sheet_by(1, cx);
         }))
         .on_action(cx.listener(|this, _: &PrevSheet, _, cx| {
             this.prev_sheet(cx);

@@ -507,3 +507,146 @@ fn first_screen_is_what_the_grid_draws_from_a1_of_the_first_tab() {
     assert!(vp["rows"].as_array().unwrap().iter().all(|r| r.as_u64().unwrap() < 40));
     assert_eq!(screen["layout"]["col_widths"]["1"], json!(140.0));
 }
+
+#[test]
+fn submit_checksum_flag_skips_computation_and_preserves_due_boundary() {
+    let mut host = visigrid_cli::collab_host::Host::new();
+    let mut next_id = 1u64;
+    fn call(host: &mut visigrid_cli::collab_host::Host, next_id: &mut u64, mut req: Value) -> Value {
+        req["id"] = json!(*next_id);
+        *next_id += 1;
+        serde_json::from_str(&host.handle_line(&req.to_string())).unwrap()
+    }
+
+    let loaded = call(&mut host, &mut next_id, json!({"cmd": "load", "document": blank(), "seq": 0}));
+    assert_eq!(loaded["ok"], json!(true));
+    assert_eq!(host.submit_checksum_calls(), 0);
+
+    // Non-due submits: checksum=false skips collab_checksum completely.
+    let s1 = call(&mut host, &mut next_id, json!({
+        "cmd": "submit",
+        "envelope": env(0, &[set(0, 0, val("10"))]),
+        "concurrent": [],
+        "checksum": false,
+    }));
+    assert_eq!(s1["ok"], json!(true));
+    assert_eq!(s1["result"], json!("op"));
+    assert_eq!(s1["seq"], json!(1));
+    assert_eq!(s1["checksum"], json!(""));
+    assert_eq!(host.submit_checksum_calls(), 0, "checksum=false must bypass collab_checksum");
+
+    let cf = CollabOp::SetCondFormats { sheet: 1, store: json!({"rules": [], "next_id": 0}) };
+    let s2 = call(&mut host, &mut next_id, json!({
+        "cmd": "submit",
+        "envelope": env(1, &[cf]),
+        "concurrent": [],
+        "checksum": false,
+    }));
+    assert_eq!(s2["ok"], json!(true));
+    assert_eq!(s2["seq"], json!(2));
+    assert_eq!(s2["checksum"], json!(""));
+    assert_eq!(host.submit_checksum_calls(), 0);
+
+    // Invalid non-boolean checksum is rejected without mutating seq or workbook.
+    let bad = call(&mut host, &mut next_id, json!({
+        "cmd": "submit",
+        "envelope": env(2, &[set(0, 2, val("99"))]),
+        "concurrent": [],
+        "checksum": "yes",
+    }));
+    assert_eq!(bad["ok"], json!(false));
+    assert_eq!(host.seq(), 2);
+    assert_eq!(host.submit_checksum_calls(), 0);
+
+    // Dropped submit right before a due sequence (seq 3) does not advance seq
+    // and does not invoke collab_checksum even when checksum=true is requested.
+    let dropped = call(&mut host, &mut next_id, json!({
+        "cmd": "submit",
+        "envelope": env(2, &[CollabOp::SetCell { sheet: 999, sheet_name: "Missing".into(), row: 0, col: 0, content: val("1") }]),
+        "concurrent": [],
+        "checksum": true,
+    }));
+    assert_eq!(dropped["ok"], json!(true));
+    assert_eq!(dropped["result"], json!("dropped"));
+    assert_eq!(host.seq(), 2);
+    assert_eq!(host.submit_checksum_calls(), 0);
+
+    // Refused submit right before a due sequence (seq 3) likewise leaves seq at 2.
+    let stale_cf = CollabOp::SetCondFormats { sheet: 1, store: json!({"rules": [], "next_id": 0}) };
+    let refused = call(&mut host, &mut next_id, json!({
+        "cmd": "submit",
+        "envelope": env(0, &[stale_cf]),
+        "concurrent": [
+            {"seq": 1, "op": s1["op"]},
+            {"seq": 2, "op": s2["op"]},
+        ],
+        "checksum": true,
+    }));
+    assert_eq!(refused["ok"], json!(true));
+    assert_eq!(refused["result"], json!("refused"));
+    assert_eq!(host.seq(), 2);
+    assert_eq!(host.submit_checksum_calls(), 0);
+
+    // Now the actual due seq 3 is accepted with checksum=true: computes exact checksum.
+    let s3 = call(&mut host, &mut next_id, json!({
+        "cmd": "submit",
+        "envelope": env(2, &[set(0, 2, val("30"))]),
+        "concurrent": [],
+        "checksum": true,
+    }));
+    assert_eq!(s3["ok"], json!(true));
+    assert_eq!(s3["result"], json!("op"));
+    assert_eq!(s3["seq"], json!(3));
+    assert_eq!(host.submit_checksum_calls(), 1);
+    let expected = checksum(host.workbook().unwrap());
+    assert_eq!(s3["checksum"], json!(expected));
+
+    // Omitted checksum field (old Go API -> new Rust host) defaults to true.
+    let s4 = call(&mut host, &mut next_id, json!({
+        "cmd": "submit",
+        "envelope": env(3, &[set(0, 3, val("40"))]),
+        "concurrent": [],
+    }));
+    assert_eq!(s4["ok"], json!(true));
+    assert_eq!(s4["seq"], json!(4));
+    assert_eq!(host.submit_checksum_calls(), 2, "omitted checksum must default to true");
+    assert_eq!(s4["checksum"], json!(checksum(host.workbook().unwrap())));
+}
+
+#[test]
+fn submit_checksum_flag_preserves_deterministic_clock_and_snapshot_over_stdio() {
+    let mut skip_host = Host::spawn();
+    let mut full_host = Host::spawn();
+    for h in [&mut skip_host, &mut full_host] {
+        h.ok(json!({"cmd": "load", "document": blank(), "seq": 0}));
+        h.ok(json!({
+            "cmd": "set_clock",
+            "now": "2026-10-03T12:00:00.123Z",
+            "tz": "America/Chicago",
+            "utc_offset_seconds": -18000,
+            "seed": 77,
+        }));
+    }
+    let ops = [
+        set(0, 0, formula("=NOW()")),
+        set(0, 1, formula("=RAND()")),
+    ];
+    let r_skip = skip_host.ok(json!({
+        "cmd": "submit",
+        "envelope": env(0, &ops),
+        "concurrent": [],
+        "checksum": false,
+    }));
+    let r_full = full_host.ok(json!({
+        "cmd": "submit",
+        "envelope": env(0, &ops),
+        "concurrent": [],
+        "checksum": true,
+    }));
+    assert_eq!(r_skip["checksum"], json!(""));
+    assert!(r_full["checksum"].as_str().is_some_and(|s| !s.is_empty()));
+    let snap_skip = skip_host.ok(json!({"cmd": "snapshot"}));
+    let snap_full = full_host.ok(json!({"cmd": "snapshot"}));
+    assert_eq!(snap_skip["checksum"], r_full["checksum"]);
+    assert_eq!(snap_skip["checksum"], snap_full["checksum"]);
+}

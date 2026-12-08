@@ -1,12 +1,22 @@
 use gpui::*;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use visigrid_engine::workbook::Workbook;
 use visigrid_io::{csv, json, native, parquet, xlsx};
 
 use crate::app::{Spreadsheet, DocumentMeta, ext_lower};
 use crate::settings::{load_doc_settings, save_doc_settings, DocumentSettings};
+
+/// Imports keep their existing calculation/display defaults. Restore only the
+/// new desktop view settings from the source document's sidecar.
+fn load_import_view_settings(path: &Path) -> DocumentSettings {
+    let saved = load_doc_settings(path);
+    let mut settings = DocumentSettings::default();
+    settings.display.limited_grid = saved.display.limited_grid;
+    settings.display.sheet_extents = saved.display.sheet_extents;
+    settings
+}
 
 // Finder-launched apps often have `/` as their working directory. Never use
 // that as the default save/export destination for a new workbook.
@@ -19,7 +29,44 @@ fn default_save_directory() -> PathBuf {
 /// Delay before showing the import overlay (prevents flash for fast imports)
 const OVERLAY_DELAY_MS: u64 = 150;
 
+pub(crate) enum ExcelProtection {
+    KeepPassword,
+    Unprotected,
+    /// Protect the export with a password chosen for it. On success the window
+    /// keeps it as the workbook's password for later exports.
+    NewPassword(visigrid_io::xlsx_crypto::Zeroizing<String>),
+}
+
+/// Choices in the Keep Password prompt, in button order. Tab then Enter
+/// picks Export Unprotected, as before Change Password was added.
+pub(crate) const EXCEL_EXPORT_CHOICES: [(&str, &str); 4] = [
+    ("keep-password", "Keep Password"),
+    ("export-plain", "Export Unprotected"),
+    ("change-password", "Change Password..."),
+    ("cancel-export", "Cancel"),
+];
+pub(crate) const EXCEL_EXPORT_CANCEL: usize = 3;
+
+pub(crate) struct ExcelExportPrompt {
+    path: PathBuf,
+    review: crate::xlsx_export::ExportReview,
+    pub(crate) focused: usize,
+}
+
 impl Spreadsheet {
+    pub(crate) fn clear_source_xlsx_password(&mut self) {
+        self.source_xlsx_password = None;
+        self.excel_export_prompt = None;
+        self.excel_new_password = None;
+        if matches!(self.mode, crate::mode::Mode::ExcelExportPassword | crate::mode::Mode::ExcelNewPassword) {
+            self.mode = crate::mode::Mode::Navigation;
+        }
+    }
+
+    pub(crate) fn has_source_xlsx_password(&self) -> bool {
+        self.source_xlsx_password.is_some()
+    }
+
     /// Replace the current workbook in-place with a blank workbook.
     ///
     /// WARNING: This is destructive - it discards all unsaved changes without
@@ -45,6 +92,7 @@ impl Spreadsheet {
         self.rewind_preview = crate::app::RewindPreviewState::Off; // Reset preview state
         self.cycle_banner.reset_for_new_file();
         self.current_file = None;
+        self.clear_source_xlsx_password();
         self.is_modified = false;
 
         // Reset terminal workspace to fallback (unsaved workbook)
@@ -54,8 +102,7 @@ impl Spreadsheet {
             self.terminal.ensure_cwd();
         }
         self.doc_settings = DocumentSettings::default();  // Reset doc settings
-        self.view_state.selected = (0, 0);
-        self.view_state.selection_end = None;
+        self.view_state.set_single_cell((0, 0));
         self.view_state.scroll_row = self.view_state.frozen_rows;
         self.view_state.scroll_col = self.view_state.frozen_cols;
         self.bump_cells_rev();  // Invalidate cell search cache
@@ -249,8 +296,7 @@ impl Spreadsheet {
                     wb.set_iterative_tolerance(tolerance);
                 });
 
-                self.view_state.selected = (0, 0);
-                self.view_state.selection_end = None;
+                self.view_state.set_single_cell((0, 0));
                 self.view_state.scroll_row = self.view_state.frozen_rows;
                 self.view_state.scroll_col = self.view_state.frozen_cols;
                 // Fingerprint above still sees the history this file was opened with.
@@ -363,6 +409,15 @@ impl Spreadsheet {
 
     /// Start background Excel import with delayed overlay
     fn start_excel_import(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+        self.start_excel_import_with_password(path, xlsx::ImportOptions::default(), cx);
+    }
+
+    pub(crate) fn start_excel_import_with_password(
+        &mut self,
+        path: &PathBuf,
+        options: xlsx::ImportOptions,
+        cx: &mut Context<Self>,
+    ) {
         if self.block_if_previewing_only(cx) { return; }
         let filename = path.file_name()
             .and_then(|n| n.to_str())
@@ -400,9 +455,10 @@ impl Spreadsheet {
         // Task B: Actual import (runs in background)
         cx.spawn(async move |this, cx| {
             // Do the import on background thread
-            let import_result = cx.background_executor()
+            let (import_result, mut retry_options) = cx.background_executor()
                 .spawn(async move {
-                    xlsx::import(&path_for_import)
+                    let result = xlsx::import_with_options_typed(&path_for_import, &options);
+                    (result, options)
                 })
                 .await;
 
@@ -425,9 +481,8 @@ impl Spreadsheet {
                         this.rewind_preview = crate::app::RewindPreviewState::Off;
                         this.import_filename = Some(filename_for_completion.clone());
                         this.import_source_dir = source_dir;
-                        this.doc_settings = DocumentSettings::default();
-                        this.view_state.selected = (0, 0);
-                        this.view_state.selection_end = None;
+                        this.doc_settings = load_import_view_settings(&path_for_recent);
+                        this.view_state.set_single_cell((0, 0));
                         this.view_state.scroll_row = this.view_state.frozen_rows;
                         this.view_state.scroll_col = this.view_state.frozen_cols;
                         this.history.clear();
@@ -437,6 +492,10 @@ impl Spreadsheet {
 
                         // Set up document identity (XLSX is native per spec)
                         this.finalize_load(&path_for_recent);
+                        if result.was_encrypted {
+                            this.source_xlsx_password = retry_options.password.take();
+                        }
+                        this.password_prompt = None;
                         this.request_title_refresh(cx);
 
                         // Build status message with timing
@@ -480,7 +539,30 @@ impl Spreadsheet {
                             this.show_import_report(cx);
                         }
                     }
+                    Err(xlsx::ImportError::PasswordRequired) => {
+                        this.status_message = Some(format!("Password required for {}", filename_for_completion));
+                        this.show_password_prompt(
+                            path_for_recent,
+                            filename_for_completion,
+                            retry_options,
+                            None,
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(xlsx::ImportError::IncorrectPassword) => {
+                        this.status_message = Some("Incorrect password".to_string());
+                        this.show_password_prompt(
+                            path_for_recent,
+                            filename_for_completion,
+                            retry_options,
+                            None,
+                            Some("Incorrect password. Please try again.".to_string()),
+                            cx,
+                        );
+                    }
                     Err(e) => {
+                        this.password_prompt = None;
                         this.import_result = None;
                         this.import_filename = None;
                         this.import_source_dir = None;
@@ -614,11 +696,10 @@ impl Spreadsheet {
                         this.import_result = None;
                         this.import_filename = Some(filename_for_completion.clone());
                         this.import_source_dir = None;
-                        this.doc_settings = DocumentSettings::default();
+                        this.doc_settings = load_import_view_settings(&path_for_recent);
                         this.col_widths.clear();
                         this.row_heights.clear();
-                        this.view_state.selected = (0, 0);
-                        this.view_state.selection_end = None;
+                        this.view_state.set_single_cell((0, 0));
                         this.view_state.scroll_row = this.view_state.frozen_rows;
                         this.view_state.scroll_col = this.view_state.frozen_cols;
                         this.history.clear();
@@ -678,13 +759,11 @@ impl Spreadsheet {
         self.import_result = None;
         self.import_filename = path.file_name().map(|n| n.to_string_lossy().into_owned());
         self.import_source_dir = path.parent().map(|p| p.to_owned());
-        self.doc_settings = DocumentSettings::default();
+        self.doc_settings = load_import_view_settings(path);
         self.col_widths.clear();
         self.row_heights.clear();
-        self.view_state.selected = (0, 0);
+        self.view_state.select_cell(0, 0);
         self.view_state.active_sheet = 0;
-        self.view_state.selection_end = None;
-        self.view_state.additional_selections.clear();
         self.view_state.scroll_row = 0;
         self.view_state.scroll_col = 0;
         self.view_state.frozen_rows = 0;
@@ -751,7 +830,7 @@ impl Spreadsheet {
     }
 
     /// Start background Excel import with options and optional sheet restore
-    fn start_excel_import_with_options(
+    pub(crate) fn start_excel_import_with_options(
         &mut self,
         path: &PathBuf,
         options: xlsx::ImportOptions,
@@ -791,9 +870,10 @@ impl Spreadsheet {
 
         // Actual import
         cx.spawn(async move |this, cx| {
-            let import_result = cx.background_executor()
+            let (import_result, mut retry_options) = cx.background_executor()
                 .spawn(async move {
-                    xlsx::import_with_options(&path_for_import, &options)
+                    let result = xlsx::import_with_options_typed(&path_for_import, &options);
+                    (result, options)
                 })
                 .await;
 
@@ -814,9 +894,8 @@ impl Spreadsheet {
                         this.rewind_preview = crate::app::RewindPreviewState::Off;
                         this.import_filename = Some(filename_for_completion.clone());
                         this.import_source_dir = source_dir;
-                        this.doc_settings = DocumentSettings::default();
-                        this.view_state.selected = (0, 0);
-                        this.view_state.selection_end = None;
+                        this.doc_settings = load_import_view_settings(&path_for_recent);
+                        this.view_state.set_single_cell((0, 0));
                         this.view_state.scroll_row = this.view_state.frozen_rows;
                         this.view_state.scroll_col = this.view_state.frozen_cols;
                         this.history.clear();
@@ -825,6 +904,10 @@ impl Spreadsheet {
                         this.add_recent_file(&path_for_recent);
 
                         this.finalize_load(&path_for_recent);
+                        if result.was_encrypted {
+                            this.source_xlsx_password = retry_options.password.take();
+                        }
+                        this.password_prompt = None;
                         this.request_title_refresh(cx);
 
                         // Restore sheet selection
@@ -871,7 +954,30 @@ impl Spreadsheet {
                             this.show_import_report(cx);
                         }
                     }
+                    Err(xlsx::ImportError::PasswordRequired) => {
+                        this.status_message = Some(format!("Password required for {}", filename_for_completion));
+                        this.show_password_prompt(
+                            path_for_recent,
+                            filename_for_completion,
+                            retry_options,
+                            Some(restore_sheet),
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(xlsx::ImportError::IncorrectPassword) => {
+                        this.status_message = Some("Incorrect password".to_string());
+                        this.show_password_prompt(
+                            path_for_recent,
+                            filename_for_completion,
+                            retry_options,
+                            Some(restore_sheet),
+                            Some("Incorrect password. Please try again.".to_string()),
+                            cx,
+                        );
+                    }
                     Err(e) => {
+                        this.password_prompt = None;
                         this.import_result = None;
                         this.import_filename = None;
                         this.import_source_dir = None;
@@ -1053,9 +1159,37 @@ impl Spreadsheet {
             })
             .unwrap_or_else(|| "untitled.sheet".to_string());
 
+        let warn_unencrypted = self.has_source_xlsx_password();
+        let window_handle = self.window_handle;
         let future = cx.prompt_for_new_path(&directory, Some(&suggested_name));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = future.await {
+                if warn_unencrypted {
+                    let prompt_rx = window_handle
+                        .update(cx, |_, window, cx| {
+                            window.prompt(
+                                PromptLevel::Warning,
+                                "Save unencrypted copy?",
+                                Some("This workbook was opened from a password-protected Excel file. Saving will write an unencrypted copy to disk. File > Export to Excel lets you keep the password."),
+                                &["Save Unencrypted", "Cancel"],
+                                cx,
+                            )
+                        })
+                        .ok();
+                    let confirmed = match prompt_rx {
+                        Some(rx) => matches!(rx.await, Ok(0)),
+                        None => false,
+                    };
+                    if !confirmed {
+                        let _ = this.update(cx, |this, cx| {
+                            this.close_after_save = false;
+                            this.quit_after_close = false;
+                            this.status_message = Some("Save cancelled".to_string());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
                 let close_result = this.update(cx, |this, cx| {
                     let saved = this.save_to_path(&path, cx);
                     // Check if we should close after save (from save_and_close flow)
@@ -1146,6 +1280,7 @@ impl Spreadsheet {
 
                 // Update document identity (handles current_file, is_modified, save_point)
                 self.finalize_save(path);
+                self.clear_source_xlsx_password();
                 self.request_title_refresh(cx);
 
                 // Merge pending run records into loaded (now persisted)
@@ -1221,6 +1356,17 @@ impl Spreadsheet {
     /// Export workbook to Excel (.xlsx) format
     /// This is a presentation snapshot - not a round-trip format.
     pub fn export_xlsx(&mut self, cx: &mut Context<Self>) {
+        self.start_xlsx_export(false, cx);
+    }
+
+    /// Export to Excel protected with a password chosen now: sets a password on
+    /// a workbook that has none, or replaces the one it was opened with (#184).
+    pub fn export_xlsx_with_password(&mut self, cx: &mut Context<Self>) {
+        self.start_xlsx_export(true, cx);
+    }
+
+    fn start_xlsx_export(&mut self, set_password: bool, cx: &mut Context<Self>) {
+        self.pending_xlsx_export_set_password = set_password;
         if self.block_read_only_recovery(cx) { return; }
         self.commit_pending_edit(cx);
         if self.mode.is_editing() { return; }
@@ -1230,7 +1376,7 @@ impl Spreadsheet {
             Err(error) => { self.status_message = Some(error); cx.notify(); return; }
         };
         if !review.needs_review() {
-            self.export_xlsx_reviewed(review, cx);
+            self.export_xlsx_reviewed(review, set_password, cx);
             return;
         }
         self.pending_xlsx_export = Some(review);
@@ -1242,7 +1388,8 @@ impl Spreadsheet {
     pub(crate) fn confirm_xlsx_export(&mut self, cx: &mut Context<Self>) {
         let Some(review) = self.pending_xlsx_export.take() else { return; };
         self.hide_export_report(cx);
-        self.export_xlsx_reviewed(review, cx);
+        let set_password = std::mem::take(&mut self.pending_xlsx_export_set_password);
+        self.export_xlsx_reviewed(review, set_password, cx);
     }
 
     pub(crate) fn select_xlsx_export_order(&mut self, order: xlsx::ExportOrder, cx: &mut Context<Self>) {
@@ -1250,7 +1397,7 @@ impl Spreadsheet {
         cx.notify();
     }
 
-    fn export_xlsx_reviewed(&mut self, review: crate::xlsx_export::ExportReview, cx: &mut Context<Self>) {
+    fn export_xlsx_reviewed(&mut self, review: crate::xlsx_export::ExportReview, set_password: bool, cx: &mut Context<Self>) {
         self.pending_xlsx_export = None;
         if self.block_read_only_recovery(cx) { return; }
         let directory = self.current_file.as_ref()
@@ -1270,53 +1417,123 @@ impl Spreadsheet {
             .unwrap_or("export");
         let suggested_name = format!("{}.xlsx", base_name);
 
+        let protected_source = self.has_source_xlsx_password();
+        let workbook_id = self.workbook.entity_id();
+        let window_handle = self.window_handle;
         let future = cx.prompt_for_new_path(&directory, Some(&suggested_name));
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(path))) = future.await {
-                let _ = this.update(cx, |this, cx| {
-                    if this.block_read_only_recovery(cx) { return; }
-                    // Rebuild layouts in case data changed
-                    let layouts = this.build_export_layouts(cx);
-
-                    if let Err(error) = review.check_current(this.wb(cx), &layouts) {
-                        this.status_message = Some(error); cx.notify(); return;
-                    }
-
-                    match xlsx::export_with_order(this.wb(cx), &path, Some(&layouts), review.order()) {
-                        Ok(result) => {
-                            let filename = path.file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("file.xlsx")
-                                .to_string();
-
-                            let has_warnings = result.has_warnings();
-                            let mut status = format!("Exported to {}", path.display());
-                            if let Some(warning) = result.warning_summary() {
-                                status.push_str(&format!(" ({})", warning));
-                            }
-                            this.status_message = Some(status);
-
-                            // Store result and show dialog if there are warnings
-                            if has_warnings {
-                                this.export_result = Some(result);
-                                this.export_filename = Some(filename);
-                                this.show_export_report(cx);
-                            } else {
-                                this.export_result = None;
-                                this.export_filename = None;
-                            }
-                        }
-                        Err(e) => {
-                            this.status_message = Some(format!("Export failed: {}", e));
-                            this.export_result = None;
-                            this.export_filename = None;
-                        }
-                    }
+            let Ok(Ok(Some(path))) = future.await else { return; };
+            let _ = window_handle.update(cx, |_, window, cx| this.update(cx, |this, cx| {
+                // A path picker can outlive the document that requested it.
+                if this.workbook.entity_id() != workbook_id || this.has_source_xlsx_password() != protected_source {
+                    this.status_message = Some("The workbook changed. Export again.".into());
                     cx.notify();
-                });
-            }
+                    return;
+                }
+                if set_password {
+                    this.show_new_excel_password(path, review, window, cx);
+                } else if protected_source {
+                    this.excel_export_prompt = Some(ExcelExportPrompt { path, review, focused: 0 });
+                    this.mode = crate::mode::Mode::ExcelExportPassword;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                } else {
+                    this.write_reviewed_xlsx(&path, &review, ExcelProtection::Unprotected, cx);
+                }
+            }));
         })
         .detach();
+    }
+
+    pub(crate) fn finish_excel_export_prompt(&mut self, choice: usize, cx: &mut Context<Self>) {
+        let Some(prompt) = self.excel_export_prompt.take() else { return; };
+        self.mode = crate::mode::Mode::Navigation;
+        let protection = match choice {
+            0 => ExcelProtection::KeepPassword,
+            1 => ExcelProtection::Unprotected,
+            2 => {
+                let ExcelExportPrompt { path, review, .. } = prompt;
+                self.excel_new_password = Some(crate::views::password_dialog::NewExcelPasswordState::new(path, review));
+                self.mode = crate::mode::Mode::ExcelNewPassword;
+                cx.notify();
+                return;
+            }
+            _ => {
+                self.status_message = Some("Export cancelled".into());
+                cx.notify();
+                return;
+            }
+        };
+        self.write_reviewed_xlsx(&prompt.path, &prompt.review, protection, cx);
+    }
+
+    pub(crate) fn write_reviewed_xlsx(
+        &mut self,
+        path: &Path,
+        review: &crate::xlsx_export::ExportReview,
+        protection: ExcelProtection,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_read_only_recovery(cx) { return; }
+        let layouts = self.build_export_layouts(cx);
+        if let Err(error) = review.check_current(self.wb(cx), &layouts) {
+            self.status_message = Some(error);
+            cx.notify();
+            return;
+        }
+
+        let write = || -> Result<xlsx::ExportResult, String> {
+            if matches!(protection, ExcelProtection::Unprotected) && !self.has_source_xlsx_password() {
+                return xlsx::export_with_order(self.wb(cx), path, Some(&layouts), review.order());
+            }
+            let start = Instant::now();
+            let (bytes, mut report) = xlsx::export_to_buffer_with_order(self.wb(cx), Some(&layouts), review.order())?;
+            let bytes = match &protection {
+                ExcelProtection::KeepPassword => {
+                    let password = self.source_xlsx_password.as_ref().ok_or("The source password is no longer available.")?;
+                    visigrid_io::xlsx_crypto::encrypt_ooxml(&bytes, password).map_err(|e| e.to_string())?
+                }
+                ExcelProtection::NewPassword(password) => {
+                    visigrid_io::xlsx_crypto::encrypt_ooxml(&bytes, password).map_err(|e| e.to_string())?
+                }
+                ExcelProtection::Unprotected => bytes,
+            };
+            visigrid_print::pdf::save_atomic(path, &bytes).map_err(|e| format!("Failed to save XLSX file: {e}"))?;
+            report.export_duration_ms = start.elapsed().as_millis();
+            Ok(report)
+        };
+        match write() {
+            Ok(report) => {
+                let mut status = format!("Exported to {}", path.display());
+                match protection {
+                    ExcelProtection::KeepPassword => status.push_str(" (password protected)"),
+                    ExcelProtection::NewPassword(password) => {
+                        // Later exports from this window offer Keep Password with it.
+                        self.source_xlsx_password = Some(password);
+                        status.push_str(" (password protected with the new password)");
+                    }
+                    ExcelProtection::Unprotected => {}
+                }
+                if let Some(warning) = report.warning_summary() {
+                    status.push_str(&format!(" ({})", warning));
+                }
+                self.status_message = Some(status);
+                if report.has_warnings() {
+                    self.export_filename = Some(path.file_name().and_then(|n| n.to_str()).unwrap_or("file.xlsx").to_string());
+                    self.export_result = Some(report);
+                    self.show_export_report(cx);
+                } else {
+                    self.export_result = None;
+                    self.export_filename = None;
+                }
+            }
+            Err(error) => {
+                self.status_message = Some(format!("Export failed: {error}"));
+                self.export_result = None;
+                self.export_filename = None;
+            }
+        }
+        cx.notify();
     }
 
     /// Export history as a deterministic Lua provenance script.
@@ -1344,9 +1561,35 @@ impl Spreadsheet {
             .and_then(|n| n.to_str())
             .map(|s| s.to_string());
 
+        let warn_unencrypted = self.has_source_xlsx_password();
+        let window_handle = self.window_handle;
         let future = cx.prompt_for_new_path(&directory, Some(&suggested_name));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = future.await {
+                if warn_unencrypted {
+                    let prompt_rx = window_handle
+                        .update(cx, |_, window, cx| {
+                            window.prompt(
+                                PromptLevel::Warning,
+                                "Export unencrypted copy?",
+                                Some("This workbook was opened from a password-protected Excel file. Exporting will write an unencrypted copy to disk."),
+                                &["Export Unencrypted", "Cancel"],
+                                cx,
+                            )
+                        })
+                        .ok();
+                    let confirmed = match prompt_rx {
+                        Some(rx) => matches!(rx.await, Ok(0)),
+                        None => false,
+                    };
+                    if !confirmed {
+                        let _ = this.update(cx, |this, cx| {
+                            this.status_message = Some("Export cancelled".to_string());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
                 let _ = this.update(cx, |this, cx| {
                     let options = ExportOptions {
                         include_header: true,
@@ -1453,9 +1696,35 @@ impl Spreadsheet {
             .unwrap_or("export");
         let suggested_name = format!("{}.{}", base_name, ext);
 
+        let warn_unencrypted = self.has_source_xlsx_password();
+        let window_handle = self.window_handle;
         let future = cx.prompt_for_new_path(&directory, Some(&suggested_name));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = future.await {
+                if warn_unencrypted {
+                    let prompt_rx = window_handle
+                        .update(cx, |_, window, cx| {
+                            window.prompt(
+                                PromptLevel::Warning,
+                                "Export unencrypted copy?",
+                                Some("This workbook was opened from a password-protected Excel file. Exporting will write an unencrypted copy to disk."),
+                                &["Export Unencrypted", "Cancel"],
+                                cx,
+                            )
+                        })
+                        .ok();
+                    let confirmed = match prompt_rx {
+                        Some(rx) => matches!(rx.await, Ok(0)),
+                        None => false,
+                    };
+                    if !confirmed {
+                        let _ = this.update(cx, |this, cx| {
+                            this.status_message = Some("Export cancelled".to_string());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
                 let _ = this.update(cx, |this, cx| {
                     if this.block_read_only_recovery(cx) { return; }
                     if let Some(refusal) = this.csv_overwrite_refusal(&path) {
@@ -1626,5 +1895,361 @@ mod row_roundtrip_tests {
             assert_eq!(app.hidden_rows.get(&app.wb(cx).active_sheet_id()), Some(&[6].into()));
             assert_eq!(app.wb(cx).active_sheet().get_raw(6, 0), "hidden record");
         }).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod limited_grid_roundtrip_tests {
+    use crate::{app::Spreadsheet, settings::Setting};
+    use gpui::BorrowAppContext;
+
+    #[gpui::test]
+    fn limited_grid_first_save_and_reopen_restore_sidecar(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::settings::init_settings_store(cx);
+            crate::load_embedded_fonts(cx);
+            cx.set_global(crate::session::SessionManager::new());
+            cx.set_global(crate::window_registry::WindowRegistry::new());
+        });
+        let view = cx.add_window(Spreadsheet::new);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limited.sheet");
+        view.update(cx, |app, _, cx| {
+            app.session_window_id = cx.update_global::<crate::session::SessionManager, _>(|mgr, _| mgr.next_window_id());
+            app.doc_settings.display.limited_grid = Setting::Value(true);
+            app.set_cell_value(6, 2, "saved", cx);
+            app.grow_grid(5, 2, cx);
+            assert!(app.current_file.is_none());
+            assert!(app.save_to_path(&path, cx), "{:?}", app.status_message);
+            app.doc_settings = Default::default();
+            app.load_file(&path, cx);
+            app.sync_limited_grid(cx);
+            assert!(app.limited_grid_enabled(cx));
+            assert_eq!((app.grid_rows(), app.grid_cols()), (25, 13));
+            assert_eq!(app.sheet(cx).get_raw(6, 2), "saved");
+            app.toggle_limited_grid(cx);
+            app.load_file(&path, cx);
+            app.sync_limited_grid(cx);
+            assert!(!app.limited_grid_enabled(cx));
+            assert_eq!((app.grid_rows(), app.grid_cols()), (crate::app::NUM_ROWS, crate::app::NUM_COLS));
+            assert_eq!(app.sheet(cx).get_raw(6, 2), "saved");
+        }).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod excel_protection_tests {
+    use super::{ExcelProtection, Spreadsheet};
+    use std::path::{Path, PathBuf};
+    use visigrid_io::xlsx;
+    use crate::xlsx_export::ExportReview;
+    use gpui::{BorrowAppContext, TestAppContext, WindowHandle};
+    use visigrid_io::xlsx_crypto::{decrypt_ooxml, is_encrypted_ooxml, CryptoError, Zeroizing};
+
+    fn setup(cx: &mut TestAppContext) -> WindowHandle<Spreadsheet> {
+        cx.update(|cx| {
+            crate::settings::init_settings_store(cx);
+            crate::load_embedded_fonts(cx);
+            crate::keybindings::register(cx, crate::settings::ModifierStyle::Platform);
+            cx.set_global(crate::session::SessionManager::new());
+            cx.set_global(crate::window_registry::WindowRegistry::new());
+        });
+        let view = cx.add_window(Spreadsheet::new);
+        view.update(cx, |app, _, cx| {
+            app.session_window_id = cx.update_global::<crate::session::SessionManager, _>(|mgr, _| mgr.next_window_id());
+        }).unwrap();
+        view
+    }
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/io/tests/fixtures/encrypted_msoffcrypto_agile.xlsx")
+    }
+
+    fn enter_password(view: WindowHandle<Spreadsheet>, cx: &mut TestAppContext, password: &str) {
+        view.update(cx, |app, _, cx| {
+            assert!(app.password_prompt.is_some());
+            for c in password.chars() {
+                app.password_prompt_insert_char(c, cx);
+            }
+            app.confirm_password_prompt(cx);
+        }).unwrap();
+        cx.run_until_parked();
+    }
+
+    fn open_protected(view: WindowHandle<Spreadsheet>, cx: &mut TestAppContext) {
+        view.update(cx, |app, _, cx| app.load_file(&fixture(), cx)).unwrap();
+        cx.run_until_parked();
+        enter_password(view, cx, "hunter2");
+        view.update(cx, |app, _, _| assert!(app.has_source_xlsx_password())).unwrap();
+    }
+
+    fn export(view: WindowHandle<Spreadsheet>, cx: &mut TestAppContext, path: &Path, keys: Option<&str>) {
+        view.update(cx, |app, _, cx| app.export_xlsx(cx)).unwrap();
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| Some(path.to_owned()));
+        cx.run_until_parked();
+        view.update(cx, |app, _, _| {
+            assert_eq!(app.excel_export_prompt.is_some(), keys.is_some());
+        }).unwrap();
+        if let Some(keys) = keys {
+            cx.simulate_keystrokes(view.into(), keys);
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn opened_excel_exports_with_its_password_and_current_edits(cx: &mut TestAppContext) {
+        let view = setup(cx);
+        open_protected(view, cx);
+        view.update(cx, |app, window, cx| {
+            app.set_cell_value(9, 2, "edited after opening", cx);
+            let snapshot = app.snapshot(window, cx);
+            assert!(snapshot.file.is_none());
+            assert!(snapshot.sheets.is_empty());
+            let json = serde_json::to_string(&snapshot).unwrap();
+            assert!(!json.contains("hunter2"));
+            assert!(!json.contains("encrypted_msoffcrypto"));
+        }).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.xlsx");
+        export(view, cx, &path, Some("enter"));
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(is_encrypted_ooxml(&bytes));
+        assert_eq!(decrypt_ooxml(&bytes, "wrong").unwrap_err(), CryptoError::IncorrectPassword);
+        let clear = decrypt_ooxml(&bytes, "hunter2").unwrap();
+        let (reopened, _) = xlsx::import_bytes_with_options_typed(&clear, None, &Default::default()).unwrap();
+        view.update(cx, |app, _, cx| {
+            assert_eq!(app.status_message.as_deref(), Some(format!("Exported to {} (password protected)", path.display()).as_str()));
+            let original = app.wb(cx);
+            assert_eq!(reopened.sheet_count(), original.sheet_count());
+            for (sheet, copy) in original.sheets().iter().zip(reopened.sheets()) {
+                assert_eq!(copy.name, sheet.name);
+                let values = |sheet: &visigrid_engine::sheet::Sheet| {
+                    sheet.cells_iter().map(|((r,c), _)| ((r,c), sheet.get_display(r,c)))
+                        .collect::<std::collections::BTreeMap<_,_>>()
+                };
+                assert_eq!(values(sheet), values(copy));
+            }
+            assert_eq!(reopened.active_sheet().get_raw(9, 2), "edited after opening");
+        }).unwrap();
+        export(view, cx, &path, Some("escape"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        export(view, cx, &path, Some("tab enter"));
+        assert!(std::fs::read(&path).unwrap().starts_with(b"PK\x03\x04"));
+        view.update(cx, |app, _, _| assert!(app.has_source_xlsx_password())).unwrap();
+    }
+
+    #[gpui::test]
+    fn save_and_replacement_load_forget_the_excel_password(cx: &mut TestAppContext) {
+        let view = setup(cx);
+        open_protected(view, cx);
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = dir.path().join("saved.sheet");
+        let export_path = dir.path().join("plain.xlsx");
+        view.update(cx, |app, _, cx| app.save(cx)).unwrap();
+        cx.simulate_new_path_selection(|_| Some(sheet.clone()));
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().unwrap().1.contains("File > Export to Excel"));
+        cx.simulate_prompt_answer("Save Unencrypted");
+        cx.run_until_parked();
+        assert!(sheet.is_file());
+        export(view, cx, &export_path, None);
+        assert!(std::fs::read(&export_path).unwrap().starts_with(b"PK\x03\x04"));
+
+        // Exercise the second import path (reimport with calculation options).
+        view.update(cx, |app, _, cx| {
+            app.start_excel_import_with_options(&fixture(), Default::default(), 0, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        enter_password(view, cx, "hunter2");
+        view.update(cx, |app, _, cx| {
+            assert!(app.has_source_xlsx_password());
+            app.load_file(&sheet, cx);
+            assert!(!app.has_source_xlsx_password());
+        }).unwrap();
+        export(view, cx, &export_path, None);
+        assert!(std::fs::read(export_path).unwrap().starts_with(b"PK\x03\x04"));
+    }
+
+    #[gpui::test]
+    fn wrong_and_cancelled_passwords_are_discarded(cx: &mut TestAppContext) {
+        let view = setup(cx);
+        view.update(cx, |app, _, cx| app.load_file(&fixture(), cx)).unwrap();
+        cx.run_until_parked();
+        enter_password(view, cx, "incorrect trial");
+        view.update(cx, |app, _, cx| {
+            let retry = app.password_prompt.as_ref().unwrap();
+            assert!(retry.error.is_some());
+            assert!(retry.input.is_empty() && retry.options.password.is_none());
+            assert!(!app.has_source_xlsx_password());
+            app.password_prompt_insert_char('x', cx);
+            app.cancel_password_prompt(cx);
+            assert!(app.password_prompt.is_none() && !app.has_source_xlsx_password());
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn ordinary_excel_export_uses_the_existing_writer_and_no_password_prompt(cx: &mut TestAppContext) {
+        let view = setup(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ordinary.xlsx");
+        let expected_path = dir.path().join("reference.xlsx");
+        view.update(cx, |app, _, cx| {
+            app.set_cell_value(0, 0, "ordinary workbook", cx);
+            app.set_cell_value(1, 0, "=1+2", cx);
+            app.set_col_width(0, 180.0);
+            let layouts = app.build_export_layouts(cx);
+            xlsx::export_with_order(app.wb(cx), &expected_path, Some(&layouts), xlsx::ExportOrder::Sorted).unwrap();
+        }).unwrap();
+        export(view, cx, &path, None);
+        // Excel ZIPs carry the creation time. Compare their workbook and layout instead.
+        let (actual, info) = xlsx::import_with_options_typed(&path, &Default::default()).unwrap();
+        let (expected, old_info) = xlsx::import_with_options_typed(&expected_path, &Default::default()).unwrap();
+        assert!(!info.was_encrypted);
+        assert_eq!(actual.active_sheet().name, expected.active_sheet().name);
+        assert_eq!(actual.active_sheet().get_raw(0, 0), expected.active_sheet().get_raw(0, 0));
+        assert_eq!(actual.active_sheet().get_raw(1, 0), expected.active_sheet().get_raw(1, 0));
+        assert_eq!(info.imported_layouts[0].col_widths, old_info.imported_layouts[0].col_widths);
+    }
+
+    /// Export to Excel with Password up to the new-password dialog.
+    fn export_with_new_password(view: WindowHandle<Spreadsheet>, cx: &mut TestAppContext, path: &Path) {
+        view.update(cx, |app, _, cx| app.export_xlsx_with_password(cx)).unwrap();
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| Some(path.to_owned()));
+        cx.run_until_parked();
+        view.update(cx, |app, _, _| {
+            assert!(app.excel_new_password.is_some());
+            assert_eq!(app.mode, crate::mode::Mode::ExcelNewPassword);
+        }).unwrap();
+    }
+
+    /// Type into the dialog's fields through the key handler.
+    fn type_new_password(view: WindowHandle<Spreadsheet>, cx: &mut TestAppContext, password: &str, confirm: &str) {
+        let spaced = |text: &str| text.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+        cx.simulate_keystrokes(view.into(), &spaced(password));
+        cx.simulate_keystrokes(view.into(), "tab");
+        cx.simulate_keystrokes(view.into(), &spaced(confirm));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn export_with_password_protects_an_unprotected_workbook(cx: &mut TestAppContext) {
+        let view = setup(cx);
+        view.update(cx, |app, _, cx| app.set_cell_value(0, 0, "payroll", cx)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("protected.xlsx");
+        export_with_new_password(view, cx, &path);
+        type_new_password(view, cx, "s3cret", "s3cret");
+        view.update(cx, |app, _, _| {
+            let state = app.excel_new_password.as_ref().unwrap();
+            assert_eq!(state.password.as_str(), "s3cret");
+            assert_eq!(state.confirm.as_str(), "s3cret");
+            // Typing went to the dialog, not the cell.
+            assert!(app.mode == crate::mode::Mode::ExcelNewPassword);
+        }).unwrap();
+        cx.simulate_keystrokes(view.into(), "enter");
+        cx.run_until_parked();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(is_encrypted_ooxml(&bytes));
+        let clear = decrypt_ooxml(&bytes, "s3cret").unwrap();
+        let (reopened, _) = xlsx::import_bytes_with_options_typed(&clear, None, &Default::default()).unwrap();
+        assert_eq!(reopened.active_sheet().get_raw(0, 0), "payroll");
+        view.update(cx, |app, _, cx| {
+            assert!(app.excel_new_password.is_none());
+            assert_eq!(app.mode, crate::mode::Mode::Navigation);
+            assert_eq!(app.wb(cx).active_sheet().get_raw(0, 0), "payroll");
+            assert!(app.status_message.as_ref().unwrap().contains("password protected with the new password"));
+            // The window now treats the workbook as protected with it.
+            assert_eq!(app.source_xlsx_password.as_ref().unwrap().as_str(), "s3cret");
+        }).unwrap();
+
+        // The next plain Export to Excel offers Keep Password with the new one.
+        let again = dir.path().join("again.xlsx");
+        export(view, cx, &again, Some("enter"));
+        assert!(decrypt_ooxml(&std::fs::read(&again).unwrap(), "s3cret").is_ok());
+    }
+
+    #[gpui::test]
+    fn change_password_replaces_the_password_a_workbook_was_opened_with(cx: &mut TestAppContext) {
+        let view = setup(cx);
+        open_protected(view, cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changed.xlsx");
+        // Keep Password, Export Unprotected, Change Password..., Cancel
+        export(view, cx, &path, Some("tab tab enter"));
+        view.update(cx, |app, _, _| assert!(app.excel_new_password.is_some())).unwrap();
+        type_new_password(view, cx, "n3w", "n3w");
+        cx.simulate_keystrokes(view.into(), "enter");
+        cx.run_until_parked();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(decrypt_ooxml(&bytes, "hunter2").unwrap_err(), CryptoError::IncorrectPassword);
+        assert!(decrypt_ooxml(&bytes, "n3w").is_ok());
+        view.update(cx, |app, _, _| {
+            assert_eq!(app.source_xlsx_password.as_ref().unwrap().as_str(), "n3w");
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn new_password_dialog_rejects_bad_input_and_cancels_cleanly(cx: &mut TestAppContext) {
+        let view = setup(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("never.xlsx");
+
+        export_with_new_password(view, cx, &path);
+        // Empty password
+        cx.simulate_keystrokes(view.into(), "enter");
+        view.update(cx, |app, _, _| {
+            let state = app.excel_new_password.as_ref().unwrap();
+            assert_eq!(state.error.as_deref(), Some("Enter a password."));
+            assert!(!state.confirm_focused);
+        }).unwrap();
+        // Mismatch: the confirmation is cleared and focused for retyping
+        type_new_password(view, cx, "abc", "abd");
+        cx.simulate_keystrokes(view.into(), "enter");
+        view.update(cx, |app, _, _| {
+            let state = app.excel_new_password.as_ref().unwrap();
+            assert_eq!(state.error.as_deref(), Some("The two passwords don't match."));
+            assert!(state.confirm.is_empty() && state.confirm_focused);
+            assert_eq!(state.password.as_str(), "abc");
+        }).unwrap();
+        // Over Excel's 255 UTF-16 unit limit
+        view.update(cx, |app, _, cx| {
+            let long = "x".repeat(256);
+            let state = app.excel_new_password.as_mut().unwrap();
+            state.password = Zeroizing::new(long.clone());
+            state.confirm = Zeroizing::new(long);
+            app.confirm_new_excel_password(cx);
+            assert_eq!(app.excel_new_password.as_ref().unwrap().error.as_deref(), Some("Use 255 characters or fewer."));
+        }).unwrap();
+        // Escape cancels without writing or remembering anything
+        cx.simulate_keystrokes(view.into(), "escape");
+        cx.run_until_parked();
+        view.update(cx, |app, _, _| {
+            assert!(app.excel_new_password.is_none());
+            assert_eq!(app.mode, crate::mode::Mode::Navigation);
+            assert!(!app.has_source_xlsx_password());
+            assert_eq!(app.status_message.as_deref(), Some("Export cancelled"));
+        }).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[gpui::test]
+    fn failed_excel_encryption_preserves_destination(cx: &mut TestAppContext) {
+        let view = setup(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.xlsx");
+        std::fs::write(&path, b"existing destination").unwrap();
+        view.update(cx, |app, _, cx| {
+            // Reader accepts passwords longer than the writer's 255 UTF-16 unit limit.
+            app.source_xlsx_password = Some(Zeroizing::new("x".repeat(256)));
+            let review = ExportReview::new(app.wb(cx), &app.build_export_layouts(cx)).unwrap();
+            app.write_reviewed_xlsx(&path, &review, ExcelProtection::KeepPassword, cx);
+            assert!(app.status_message.as_ref().unwrap().contains("Export failed"));
+            assert!(app.has_source_xlsx_password());
+        }).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing destination");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

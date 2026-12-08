@@ -61,6 +61,12 @@ mod fonts;
 pub(crate) use visigrid_engine::formula::help as formula_context;
 mod formula_refs;
 mod grid_ops;
+mod count_dialog;
+mod limited_grid;
+#[cfg(test)]
+mod limited_grid_tests;
+#[cfg(test)]
+mod shortcuts_window_tests;
 mod hints;
 mod history;
 mod ime;
@@ -92,6 +98,7 @@ mod ref_target;
 mod review_mode;
 mod role_styles;
 mod search;
+mod shortcuts;
 mod selection_differences;
 pub(crate) use visigrid_engine::series_fill;
 mod session;
@@ -132,6 +139,8 @@ pub mod workbook_view;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod input_regression_tests;
 
 use std::env;
 use std::sync::{Arc, Mutex};

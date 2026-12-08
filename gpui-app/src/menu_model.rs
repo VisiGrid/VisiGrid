@@ -20,10 +20,11 @@ pub enum MenuAction {
     ClearCondFormats,
     NewWorkbook, Open, Save, SaveAs,
     OpenCloud, MoveToCloud,
-    ExportCsv, ExportTsv, ExportJson, ExportXlsx, ExportPdf, PrintPreview,
+    ExportCsv, ExportTsv, ExportJson, ExportXlsx, ExportXlsxWithPassword, ExportPdf, PrintPreview,
     Undo, Redo, Cut, Copy, Paste, PasteValues, Delete, Find, GoTo,
     CommandPalette, Inspector, ZoomIn, ZoomOut, ZoomReset,
     UseCompactToolbar, UseRibbonToolbar, ToggleRibbonCollapsed,
+    ToggleLimitedGrid, ShrinkGridToData,
     ShowFormulas, ShowZeros, FormatBar, Minimap, Profiler, ApproveModel,
     FreezeTopRow, FreezeFirstCol, FreezePanes, UnfreezePanes,
     Bold, Italic, Underline, Font,
@@ -62,6 +63,7 @@ pub fn file_menu_entries() -> Vec<MenuEntry> {
         MenuEntry::Item { label: "Export as TSV...", shortcut: None, action: MenuAction::ExportTsv, accel: Some('t') },
         MenuEntry::Item { label: "Export as JSON...", shortcut: None, action: MenuAction::ExportJson, accel: Some('j') },
         MenuEntry::Item { label: "Export to Excel (.xlsx)...", shortcut: None, action: MenuAction::ExportXlsx, accel: Some('x') },
+        MenuEntry::Item { label: "Export to Excel with Password...", shortcut: None, action: MenuAction::ExportXlsxWithPassword, accel: Some('w') },
         MenuEntry::Item { label: "Export PDF...", shortcut: None, action: MenuAction::ExportPdf, accel: Some('p') },
         MenuEntry::Item { label: "Print...", shortcut: Some("Ctrl+P"), action: MenuAction::PrintPreview, accel: Some('r') },
     ]
@@ -109,6 +111,9 @@ pub fn view_menu_entries() -> Vec<MenuEntry> {
         MenuEntry::Item { label: "Toolbar: Compact", shortcut: None, action: MenuAction::UseCompactToolbar, accel: Some('o') },
         MenuEntry::Item { label: "Toolbar: Ribbon", shortcut: None, action: MenuAction::UseRibbonToolbar, accel: Some('n') },
         MenuEntry::Item { label: "Collapse/Expand Ribbon", shortcut: None, action: MenuAction::ToggleRibbonCollapsed, accel: Some('e') },
+        MenuEntry::Separator,
+        MenuEntry::Item { label: "Toggle Limited Grid", shortcut: None, action: MenuAction::ToggleLimitedGrid, accel: Some('g') },
+        MenuEntry::Item { label: "Shrink to data", shortcut: None, action: MenuAction::ShrinkGridToData, accel: Some('s') },
     ]
 }
 
@@ -279,6 +284,7 @@ fn dispatch_action(app: &mut Spreadsheet, action: MenuAction, window: &mut Windo
         MenuAction::ExportTsv => app.export_tsv(cx),
         MenuAction::ExportJson => app.export_json(cx),
         MenuAction::ExportXlsx => app.export_xlsx(cx),
+        MenuAction::ExportXlsxWithPassword => app.export_xlsx_with_password(cx),
         MenuAction::ExportPdf => app.show_pdf_export(cx),
         MenuAction::PrintPreview => app.show_print_preview(cx),
         MenuAction::Undo => app.undo(cx),
@@ -304,6 +310,8 @@ fn dispatch_action(app: &mut Spreadsheet, action: MenuAction, window: &mut Windo
         MenuAction::AddCondFormat => app.show_add_cond_format(cx),
         MenuAction::ManageCondFormats => app.toggle_cf_panel(cx),
         MenuAction::ClearCondFormats => app.clear_cond_formats_in_selection(cx),
+        MenuAction::ToggleLimitedGrid => app.toggle_limited_grid(cx),
+        MenuAction::ShrinkGridToData => app.shrink_grid_to_data(cx),
         MenuAction::Minimap => { app.minimap_visible = !app.minimap_visible; cx.notify(); }
         MenuAction::Profiler => {
             app.profiler_visible = !app.profiler_visible;

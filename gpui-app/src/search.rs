@@ -182,6 +182,8 @@ pub enum CommandId {
     PrintPreview,
     ExportTsv,
     ExportJson,
+    ExportXlsx,
+    ExportXlsxWithPassword,
 
     UseCompactToolbar,
     UseRibbonToolbar,
@@ -197,6 +199,8 @@ pub enum CommandId {
     ToggleProfiler,
     ProfileNextRecalc,
     ClearProfiler,
+    ToggleLimitedGrid,
+    ShrinkGridToData,
     ToggleMinimap,
     ToggleZenMode,
     ZoomIn,
@@ -241,6 +245,8 @@ pub enum CommandId {
     NextSheet,
     PrevSheet,
     AddSheet,
+    MoveSheetLeft,
+    MoveSheetRight,
 
     // Pivot tables
     CreateTable,
@@ -423,12 +429,16 @@ impl CommandId {
             Self::PrintPreview => "Print",
             Self::ExportTsv => "Export as TSV",
             Self::ExportJson => "Export as JSON",
+            Self::ExportXlsx => "Export to Excel",
+            Self::ExportXlsxWithPassword => "Export to Excel with Password",
             Self::SelectTheme => "Select Theme...",
             Self::SelectFont => "Select Font...",
             Self::ToggleInspector => "Toggle Inspector",
             Self::ToggleProfiler => "Toggle Profiler",
             Self::ProfileNextRecalc => "Profile Next Recalc",
             Self::ClearProfiler => "Clear Profiler",
+            Self::ToggleLimitedGrid => "Toggle Limited Grid",
+            Self::ShrinkGridToData => "Shrink to data",
             Self::ToggleMinimap => "Toggle Minimap",
             Self::ToggleZenMode => "Toggle Zen Mode",
             Self::ZoomIn => "Zoom In",
@@ -465,6 +475,8 @@ impl CommandId {
             Self::NextSheet => "Next Sheet",
             Self::PrevSheet => "Previous Sheet",
             Self::AddSheet => "Add Sheet",
+            Self::MoveSheetLeft => "Move Sheet Left",
+            Self::MoveSheetRight => "Move Sheet Right",
             Self::CreateTable => "Create Table",
             Self::InsertPivotTable => "Insert PivotTable",
             Self::RefreshPivot => "Refresh PivotTable",
@@ -720,12 +732,16 @@ impl CommandId {
             Self::PrintPreview => "printer print preview copies pages paper",
             Self::ExportTsv => "save tab separated",
             Self::ExportJson => "save array",
+            Self::ExportXlsx => "save xlsx workbook",
+            Self::ExportXlsxWithPassword => "save xlsx encrypt protect password lock",
             Self::SelectTheme => "appearance color scheme dark light",
             Self::SelectFont => "appearance typography",
             Self::ToggleInspector => "panel sidebar",
             Self::ToggleProfiler => "profiler performance timing hotspot",
             Self::ProfileNextRecalc => "profile recalc run",
             Self::ClearProfiler => "clear profiler reset",
+            Self::ToggleLimitedGrid => "limited grid bounded finite sheet extent",
+            Self::ShrinkGridToData => "limited grid shrink fit data extent",
             Self::ToggleMinimap => "minimap density navigator overview map",
             Self::ToggleZenMode => "distraction free fullscreen focus",
             Self::ZoomIn => "magnify scale enlarge bigger larger",
@@ -749,6 +765,8 @@ impl CommandId {
             Self::NextSheet => "tab worksheet",
             Self::PrevSheet => "tab worksheet",
             Self::AddSheet => "new tab worksheet",
+            Self::MoveSheetLeft => "reorder tab worksheet order",
+            Self::MoveSheetRight => "reorder tab worksheet order",
             Self::CreateTable => "table structured named columns headers banding range",
             Self::InsertPivotTable => "pivot table summarize group aggregate crosstab report sum count distinct",
             Self::RefreshPivot => "pivot table refresh update recalculate",
@@ -921,6 +939,8 @@ impl CommandId {
             Self::PrintPreview,
             Self::ExportTsv,
             Self::ExportJson,
+            Self::ExportXlsx,
+            Self::ExportXlsxWithPassword,
             Self::UseCompactToolbar,
             Self::UseRibbonToolbar,
             Self::ToggleRibbonCollapsed,
@@ -931,6 +951,8 @@ impl CommandId {
             Self::ToggleProfiler,
             Self::ProfileNextRecalc,
             Self::ClearProfiler,
+            Self::ToggleLimitedGrid,
+            Self::ShrinkGridToData,
             Self::ToggleMinimap,
             Self::ToggleZenMode,
             Self::ZoomIn,
@@ -966,6 +988,8 @@ impl CommandId {
             Self::NextSheet,
             Self::PrevSheet,
             Self::AddSheet,
+            Self::MoveSheetLeft,
+            Self::MoveSheetRight,
             Self::CreateTable,
             Self::InsertPivotTable,
             Self::RefreshPivot,
@@ -1046,6 +1070,8 @@ impl CommandId {
             | Self::ExportCsv
             | Self::ExportTsv
             | Self::ExportJson
+            | Self::ExportXlsx
+            | Self::ExportXlsxWithPassword
             | Self::HubCheckStatus
             | Self::HubPull
             | Self::HubPublish
@@ -1083,6 +1109,8 @@ impl CommandId {
             | Self::PreviousComment
             | Self::ToggleCommentsSidebar
             | Self::ToggleProfiler
+            | Self::ToggleLimitedGrid
+            | Self::ShrinkGridToData
             | Self::ToggleMinimap
             | Self::ToggleZenMode
             | Self::ZoomIn
@@ -1237,6 +1265,8 @@ impl CommandId {
             | Self::NextSheet
             | Self::PrevSheet
             | Self::AddSheet
+            | Self::MoveSheetLeft
+            | Self::MoveSheetRight
             | Self::ShowAISettings => None,
         }
     }

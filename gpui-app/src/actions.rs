@@ -48,6 +48,7 @@ actions!(editing, [
     FillRight,
     TrimWhitespace,
     InsertRowsOrCols,    // Ctrl+= / Ctrl++ - insert rows/cols based on selection
+    InsertRowsOrColsWithCount, // Ctrl+Shift+Enter - open the count picker
     DeleteRowsOrCols,    // Ctrl+- - delete rows/cols based on selection
     HideRows,            // Ctrl+9 - hide selected rows
     UnhideRows,          // Ctrl+Shift+9 - unhide rows adjacent to selection
@@ -133,6 +134,7 @@ actions!(file, [
     ExportTsv,
     ExportJson,
     ExportXlsx,
+    ExportXlsxWithPassword,  // Export to Excel protected with a new password (#184)
     ExportPdf,
     PrintPreview,
     ExportProvenance,  // Phase 9A: Export history as Lua script
@@ -152,6 +154,7 @@ actions!(view, [
     ShowFormatPanel,  // Ctrl+1 - opens inspector with Format tab
     ShowPreferences,  // Cmd+, on macOS - currently routes to theme picker
     OpenKeybindings,  // Open keybindings.json for editing
+    ShowKeyboardShortcuts,  // Help > Keyboard Shortcuts: the searchable list
     ToggleProblems,
     FitColumnWidth,
     CenterAcrossSelection,         // Ctrl/Cmd+Alt+C: center a title without merging (converts merges in the selection)
@@ -164,6 +167,8 @@ actions!(view, [
     UseRibbonToolbar,
     ToggleRibbonCollapsed,
     ToggleFormulaView,
+    ToggleLimitedGrid,
+    ShrinkGridToData,
     ToggleGridlines,  // Alt+W, V, G - Excel ribbon sequence
     ToggleMinimap,
     ToggleShowZeros,
@@ -284,6 +289,8 @@ actions!(sheets, [
     NextSheet,
     PrevSheet,
     AddSheet,
+    MoveSheetLeft,
+    MoveSheetRight,
 ]);
 
 actions!(table, [CreateTable]);

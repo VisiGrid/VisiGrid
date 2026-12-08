@@ -159,13 +159,13 @@ impl Spreadsheet {
 
         // Get current selection from active pane (single cell only for now)
         let view_state = self.active_view_state();
-        if view_state.selection_end.is_some() {
+        if view_state.selection_end().is_some() {
             // Range selection - disable trace
             self.trace_cache = None;
             return;
         }
 
-        let (row, col) = view_state.selected;
+        let (row, col) = view_state.active_cell();
         let sheet_id = self.sheet(cx).id;
         let source = CellId::new(sheet_id, row, col);
 
@@ -219,13 +219,13 @@ impl Spreadsheet {
 
         // Check if selection matches cached source
         let view_state = self.active_view_state();
-        if view_state.selection_end.is_some() {
+        if view_state.selection_end().is_some() {
             // Range selection - clear trace
             self.trace_cache = None;
             return;
         }
 
-        let (row, col) = view_state.selected;
+        let (row, col) = view_state.active_cell();
         let sheet_id = self.sheet(cx).id;
 
         // Check if cache is still valid
@@ -413,6 +413,8 @@ impl Spreadsheet {
         total: usize,
         cx: &mut Context<Self>,
     ) {
+        let Some(target_index) = self.wb(cx).sheets().iter().position(|s| s.id == target.sheet) else { return; };
+        if !self.allow_grid_jump(target_index, target.row, target.col, cx) { return; }
         let current_sheet = self.sheet(cx).id;
 
         // Switch sheet if needed
@@ -428,12 +430,10 @@ impl Spreadsheet {
         }
 
         // Navigate to cell (without extending selection)
-        let view_state = self.active_view_state_mut();
-        view_state.selected = (target.row, target.col);
-        view_state.selection_end = None;
-        view_state.additional_selections.clear();
+        self.active_view_state_mut().select_cell(target.row, target.col);
 
         // Ensure cell is visible
+        self.sync_limited_grid(cx);
         self.ensure_cell_visible(target.row, target.col);
 
         // Status message
@@ -463,6 +463,8 @@ impl Spreadsheet {
         };
 
         let source = cache.source;
+        let Some(target_index) = self.wb(cx).sheets().iter().position(|s| s.id == source.sheet) else { return; };
+        if !self.allow_grid_jump(target_index, source.row, source.col, cx) { return; }
         let current_sheet = self.sheet(cx).id;
 
         // Switch sheet if needed
@@ -477,12 +479,10 @@ impl Spreadsheet {
         }
 
         // Navigate to source cell
-        let view_state = self.active_view_state_mut();
-        view_state.selected = (source.row, source.col);
-        view_state.selection_end = None;
-        view_state.additional_selections.clear();
+        self.active_view_state_mut().select_cell(source.row, source.col);
 
         // Ensure cell is visible
+        self.sync_limited_grid(cx);
         self.ensure_cell_visible(source.row, source.col);
 
         // Reset cycle indices

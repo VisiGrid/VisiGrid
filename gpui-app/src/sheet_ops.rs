@@ -17,7 +17,17 @@ use crate::history::{CellChange, CellFormatPatch, FormatActionKind, MutationSour
 use crate::mode::Mode;
 use crate::session::SessionManager;
 use crate::window_registry::{WindowInfo, WindowRegistry};
+use crate::workbook_view::PrimarySelectionSnapshot;
 
+/// Where the user left a sheet: selection and scroll position. Kept per
+/// sheet so switching back returns to the same place (#203), as Excel does.
+#[derive(Clone, Debug)]
+pub(crate) struct SheetViewMemory {
+    selection: PrimarySelectionSnapshot,
+    additional_selections: Vec<((usize, usize), Option<(usize, usize)>)>,
+    scroll_row: usize,
+    scroll_col: usize,
+}
 #[derive(Clone, Debug)]
 pub(crate) struct SheetRenameDraft {
     revision: u64,
@@ -59,7 +69,7 @@ impl Spreadsheet {
     /// Freeze boundaries are view-slot positions, not canonical record identities.
     pub fn freeze_panes(&mut self, cx: &mut Context<Self>) {
         if (self.cloud_live_enabled() && self.block_if_previewing(cx)) || self.block_if_previewing_only(cx) { return; }
-        let (row, col) = self.active_view_state().selected;
+        let (row, col) = self.active_view_state().active_cell();
         if (row, col) == (0, 0) {
             self.status_message = Some("Select a cell to freeze rows above and columns to the left".into());
             cx.notify(); return;
@@ -221,6 +231,7 @@ impl Spreadsheet {
     pub fn set_cell_value(&mut self, row: usize, col: usize, value: &str, cx: &mut Context<Self>) {
         if self.block_if_previewing_cell(cx) { return; }
         if self.cloud_live_cell(row,col,value,cx) { return; }
+        self.limited_grid.invalidate();
         self.workbook.update(cx, |wb, _| {
             // The tracked write also re-evaluates spills the edit blocks or
             // unblocks (typing into a spilled cell gives its anchor #SPILL!,
@@ -236,6 +247,7 @@ impl Spreadsheet {
     pub fn clear_cell_value(&mut self, row: usize, col: usize, cx: &mut Context<Self>) {
         if self.block_if_previewing_cell(cx) { return; }
         if self.cloud_live_cell(row,col,"",cx) { return; }
+        self.limited_grid.invalidate();
         self.workbook.update(cx, |wb, _| {
             let index = wb.active_sheet_index();
             wb.clear_cell_tracked(index, row, col);
@@ -250,6 +262,7 @@ impl Spreadsheet {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Sheet) -> R,
     ) -> R {
+        self.limited_grid.invalidate();
         self.workbook.update(cx, |wb, _| {
             f(wb.active_sheet_mut())
         })
@@ -262,6 +275,7 @@ impl Spreadsheet {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Sheet) -> R,
     ) -> Option<R> {
+        self.limited_grid.invalidate();
         self.workbook.update(cx, |wb, _| {
             wb.sheet_mut(sheet_idx).map(f)
         })
@@ -279,6 +293,7 @@ impl Spreadsheet {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Workbook, &mut Context<Workbook>) -> R,
     ) -> R {
+        self.limited_grid.invalidate();
         self.workbook.update(cx, f)
     }
 
@@ -296,6 +311,7 @@ impl Spreadsheet {
     /// Shorthand for workbook mutation: `self.wb_mut(cx, |wb| wb.method())`
     #[inline]
     pub fn wb_mut<R>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Workbook) -> R) -> R {
+        self.limited_grid.invalidate();
         self.workbook.update(cx, |wb, _| f(wb))
     }
 
@@ -490,6 +506,7 @@ impl Spreadsheet {
         cx.update_global::<SessionManager, _>(|mgr, _| {
             mgr.save_now();
         });
+        self.clear_source_xlsx_password();
     }
 
     /// Unregister this window from the global registry (call on close)
@@ -514,6 +531,8 @@ impl Spreadsheet {
         // A newly loaded document has no truncated CSV behind it (the CSV
         // import sets this again after calling here)
         self.csv_protected_source = None;
+        // Cleared on every load; encrypted XLSX imports set this right after finalize_load.
+        self.clear_source_xlsx_password();
         self.view_state.scroll_row = self.view_state.scroll_row.max(self.view_state.frozen_rows);
         self.view_state.scroll_col = self.view_state.scroll_col.max(self.view_state.frozen_cols);
         let ext = ext_lower(path);
@@ -546,6 +565,10 @@ impl Spreadsheet {
         if self.terminal.visible {
             self.terminal.ensure_cwd();
         }
+
+        // Sheet ids restart in every file, so positions remembered for the
+        // previous document must not be applied to this one.
+        self.sheet_view_memory.clear();
 
         // CRITICAL: Set save point AFTER load completes
         // This ensures the document starts "clean" (not dirty)
@@ -639,8 +662,9 @@ impl Spreadsheet {
             return;
         }
         let next = current + 1;
+        self.remember_sheet_view();
         if self.activate_sheet(next, cx) {
-            self.clear_selection_state();
+            self.restore_sheet_view();
             cx.notify();
         }
     }
@@ -656,8 +680,9 @@ impl Spreadsheet {
             return;
         }
         let previous = current - 1;
+        self.remember_sheet_view();
         if self.activate_sheet(previous, cx) {
-            self.clear_selection_state();
+            self.restore_sheet_view();
             cx.notify();
         }
     }
@@ -669,8 +694,7 @@ impl Spreadsheet {
         if self.mode.is_formula() {
             if self.activate_sheet(index, cx) {
                 // Reset scroll/selection on the target sheet but stay in formula mode
-                self.view_state.selected = (0, 0);
-                self.view_state.selection_end = None;
+                self.view_state.set_single_cell((0, 0));
                 self.view_state.scroll_row = self.view_state.frozen_rows;
                 self.view_state.scroll_col = self.view_state.frozen_cols;
                 // Track which sheet the ref target is on
@@ -706,8 +730,9 @@ impl Spreadsheet {
         // Commit any pending edit before switching sheets
         self.commit_pending_edit(cx);
         if self.mode.is_editing() { return; }
+        self.remember_sheet_view();
         if self.activate_sheet(index, cx) {
-            self.clear_selection_state();
+            self.restore_sheet_view();
             // Clear history highlight unless it's for the new sheet
             if let Some((sheet_idx, _, _, _, _)) = self.history_highlight_range {
                 if sheet_idx != index {
@@ -733,10 +758,65 @@ impl Spreadsheet {
         if let Err(error) = result { self.status_message = Some(error); cx.notify(); }
     }
 
+    /// Move the sheet at `from` to position `to` as one undoable step. The
+    /// active sheet stays active; formulas are unaffected (they name sheets).
+    pub fn move_sheet(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to { return; }
+        if (self.cloud_live_enabled() && self.block_if_previewing(cx)) || self.block_if_previewing_only(cx) { return; }
+        self.commit_pending_edit(cx);
+        if self.mode.is_editing() { return; }
+        self.cancel_sheet_rename(cx);
+        self.sheet_context_menu = None;
+        let Some(sheet) = self.wb(cx).sheet(from) else { return; };
+        let (id, name) = (sheet.id, sheet.name.clone());
+        let result = self.wb(cx).prepare_sheet_move(id, to).and_then(|(candidate, commit)| {
+            if commit.is_empty() { return Ok(()); }
+            self.publish_table_batch(candidate, commit, format!("Move sheet '{name}'"), crate::history::MutationSource::Human, cx)
+        });
+        if let Err(error) = result { self.status_message = Some(error); }
+        cx.notify();
+    }
+
+    /// Move the active sheet one place left (`-1`) or right (`1`).
+    pub fn move_active_sheet_by(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let from = self.wb(cx).active_sheet_index();
+        let count = self.wb(cx).sheet_count();
+        let to = from as isize + delta;
+        if to < 0 || to >= count as isize { return; }
+        self.move_sheet(from, to as usize, cx);
+    }
+
     /// Clear selection state when switching sheets
+    /// Record where the user is on the active sheet before leaving it.
+    pub(crate) fn remember_sheet_view(&mut self) {
+        let view = &self.view_state;
+        let memory = SheetViewMemory {
+            selection: view.primary_selection_snapshot(),
+            additional_selections: view.additional_selections.clone(),
+            scroll_row: view.scroll_row,
+            scroll_col: view.scroll_col,
+        };
+        self.sheet_view_memory.insert(self.cached_sheet_id(), memory);
+    }
+
+    /// After switching sheets: return to where the user left this sheet, or
+    /// to A1 on a first visit. Edit state is reset either way. Freeze panes
+    /// and Limited Grid bounds are applied on top (`update_cached_sheet_id`
+    /// and `sync_limited_grid` clamp scroll and selection).
+    pub(crate) fn restore_sheet_view(&mut self) {
+        self.clear_selection_state();
+        let Some(memory) = self.sheet_view_memory.get(&self.cached_sheet_id()).cloned() else {
+            return;
+        };
+        let view = &mut self.view_state;
+        view.restore_primary_selection(memory.selection);
+        view.additional_selections = memory.additional_selections;
+        view.scroll_row = memory.scroll_row.max(view.frozen_rows);
+        view.scroll_col = memory.scroll_col.max(view.frozen_cols);
+    }
+
     pub(crate) fn clear_selection_state(&mut self) {
-        self.view_state.selected = (0, 0);
-        self.view_state.selection_end = None;
+        self.view_state.set_single_cell((0, 0));
         self.view_state.scroll_row = self.view_state.frozen_rows;
         self.view_state.scroll_col = self.view_state.frozen_cols;
         self.mode = Mode::Navigation;

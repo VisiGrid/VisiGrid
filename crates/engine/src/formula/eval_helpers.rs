@@ -132,7 +132,7 @@ pub fn try_parse_date_string(s: &str) -> Option<f64> {
     }
 
     // Try ISO format: YYYY-MM-DD or YYYY/MM/DD
-    if s.len() >= 8 && s.len() <= 10 {
+    if s.len() >= 6 && s.len() <= 10 {
         // Check for ISO pattern (starts with 4-digit year)
         if let Some(sep_pos) = s.find(['-', '/']) {
             if sep_pos == 4 {
@@ -152,14 +152,19 @@ pub fn try_parse_date_string(s: &str) -> Option<f64> {
             }
         }
 
-        // Try US format: MM/DD/YYYY or MM-DD-YYYY
+        // Try US format: MM/DD/YYYY or MM-DD-YYYY, or with a two-digit year
+        // (10/8/26), which Excel reads as 1930-2029: 00-29 is 20xx, 30-99 is 19xx.
         if let Some(sep) = s.chars().find(|&c| c == '/' || c == '-') {
             let parts: Vec<&str> = s.split(sep).collect();
-            if parts.len() == 3 && parts[2].len() == 4 {
+            if parts.len() == 3 && (parts[2].len() == 4 || parts[2].len() == 2) {
                 if let (Ok(month), Ok(day), Ok(year)) = (
                     parts[0].parse::<i32>(),
                     parts[1].parse::<i32>(),
-                    parts[2].parse::<i32>(),
+                    parts[2].parse::<i32>().map(|y| match (parts[2].len(), y) {
+                        (2, 0..=29) => 2000 + y,
+                        (2, _) => 1900 + y,
+                        _ => y,
+                    }),
                 ) {
                     if (1..=12).contains(&month) && (1..=31).contains(&day) && (1900..=9999).contains(&year) {
                         return Some(date_to_serial(year, month, day));
@@ -567,25 +572,31 @@ pub(crate) fn get_text_for_sheet<L: CellLookup>(lookup: &L, sheet: &SheetRef, ro
 }
 
 pub(crate) fn collect_numbers<L: CellLookup>(args: &[BoundExpr], lookup: &L) -> Result<Vec<f64>, String> {
+    collect_numbers_impl(args, lookup, false)
+}
+
+/// COUNT ignores error-valued cells in ranges and arrays.
+pub(crate) fn collect_count_numbers<L: CellLookup>(args: &[BoundExpr], lookup: &L) -> Result<Vec<f64>, String> {
+    collect_numbers_impl(args, lookup, true)
+}
+
+fn collect_numbers_impl<L: CellLookup>(args: &[BoundExpr], lookup: &L, ignore_range_errors: bool) -> Result<Vec<f64>, String> {
     let mut values = Vec::new();
 
     for arg in args {
         match arg {
             Expr::Range { sheet, start_col, start_row, end_col, end_row, .. } => {
-                collect_numbers_from_range_sheet(sheet, *start_row, *start_col, *end_row, *end_col, lookup, &mut values)?;
+                collect_numbers_from_range_sheet(sheet, *start_row, *start_col, *end_row, *end_col, lookup, &mut values, ignore_range_errors)?;
             }
             Expr::NamedRange(name) => {
                 // Resolve named range and collect numbers from it
                 match lookup.resolve_named_range(name) {
                     None => return Err(format!("#NAME? '{}'", name)),
                     Some(NamedRangeResolution::Cell { row, col }) => {
-                        let text = lookup.get_text(row, col);
-                        if let Ok(n) = text.parse::<f64>() {
-                            values.push(n);
-                        }
+                        collect_numbers_from_range_sheet(&SheetRef::Current, row, col, row, col, lookup, &mut values, ignore_range_errors)?;
                     }
                     Some(NamedRangeResolution::Range { start_row, start_col, end_row, end_col }) => {
-                        collect_numbers_from_range(start_row, start_col, end_row, end_col, lookup, &mut values);
+                        collect_numbers_from_range_sheet(&SheetRef::Current, start_row, start_col, end_row, end_col, lookup, &mut values, ignore_range_errors)?;
                     }
                 }
             }
@@ -600,7 +611,8 @@ pub(crate) fn collect_numbers<L: CellLookup>(args: &[BoundExpr], lookup: &L) -> 
                                 match arr.get(r, c) {
                                     // An error inside the array is the result, as with
                                     // an error cell inside a range.
-                                    Some(Value::Error(e)) => return Err(e.clone()),
+                                    Some(Value::Error(e)) if !ignore_range_errors => return Err(e.clone()),
+                                    Some(Value::Empty) if ignore_range_errors => {},
                                     Some(v) => {
                                         if let Ok(n) = EvalResult::from_value(v).to_number() {
                                             values.push(n);
@@ -623,8 +635,8 @@ pub(crate) fn collect_numbers<L: CellLookup>(args: &[BoundExpr], lookup: &L) -> 
     Ok(values)
 }
 
-/// Collect numbers from a range, supporting cross-sheet references
-pub(crate) fn collect_numbers_from_range_sheet<L: CellLookup>(
+/// Collect numbers from a range, supporting cross-sheet references.
+fn collect_numbers_from_range_sheet<L: CellLookup>(
     sheet: &SheetRef,
     start_row: usize,
     start_col: usize,
@@ -632,35 +644,20 @@ pub(crate) fn collect_numbers_from_range_sheet<L: CellLookup>(
     end_col: usize,
     lookup: &L,
     values: &mut Vec<f64>,
+    ignore_errors: bool,
 ) -> Result<(), String> {
-    // Check for RefError early
     if let SheetRef::RefError { .. } = sheet {
         return Err("#REF!".to_string());
     }
-
     let min_row = start_row.min(end_row);
     let max_row = start_row.max(end_row);
     let min_col = start_col.min(end_col);
     let max_col = start_col.max(end_col);
-
-    // Only numeric values, skipping text/empty; see CellLookup::numbers_in_range.
-    lookup.numbers_in_range(sheet, min_row, min_col, max_row, max_col, values)
-}
-
-/// Legacy helper for same-sheet ranges (used by named range resolution)
-fn collect_numbers_from_range<L: CellLookup>(
-    start_row: usize,
-    start_col: usize,
-    end_row: usize,
-    end_col: usize,
-    lookup: &L,
-    values: &mut Vec<f64>,
-) {
-    let _ = collect_numbers_from_range_sheet(
-        &SheetRef::Current,
-        start_row, start_col, end_row, end_col,
-        lookup, values
-    );
+    if ignore_errors {
+        lookup.numbers_in_range(sheet, min_row, min_col, max_row, max_col, values)
+    } else {
+        lookup.checked_numbers_in_range(sheet, min_row, min_col, max_row, max_col, values)
+    }
 }
 
 pub(crate) fn collect_all_values<L: CellLookup>(args: &[BoundExpr], lookup: &L) -> Vec<EvalResult> {
@@ -843,6 +840,20 @@ mod tests {
         assert!(try_parse_date_string("123").is_none());
         assert!(try_parse_date_string("").is_none());
         assert!(try_parse_date_string("13/01/2023").is_none()); // Invalid month for US format when year is last
+    }
+
+    #[test]
+    fn test_parse_us_date_two_digit_year() {
+        // Excel's window: 00-29 is 2000s, 30-99 is 1900s.
+        assert_eq!(try_parse_date_string("10/8/26"), try_parse_date_string("10/08/2026"));
+        assert_eq!(try_parse_date_string("1/1/00"), try_parse_date_string("01/01/2000"));
+        assert_eq!(try_parse_date_string("12/31/29"), try_parse_date_string("12/31/2029"));
+        assert_eq!(try_parse_date_string("1/1/30"), try_parse_date_string("01/01/1930"));
+        assert_eq!(try_parse_date_string("8-29-24"), try_parse_date_string("08-29-2024"));
+        // A three-digit year, or a lone number, is not a date.
+        assert!(try_parse_date_string("1/1/202").is_none());
+        assert!(try_parse_date_string("13/1/26").is_none());
+        assert!(try_parse_date_string("1/1").is_none());
     }
 
     #[test]

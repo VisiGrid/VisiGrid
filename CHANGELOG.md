@@ -1,5 +1,101 @@
 # Changelog
 
+## 0.58.0
+
+- **Excel export.** Set a password when exporting a workbook to Excel, or change the password when re-exporting a protected workbook. [#207](https://github.com/VisiGrid/VisiGrid/pull/207)
+- **Conditional formatting.** Move the caret and edit anywhere in a rule, including long rules. Choose bold, text color, and fill color independently and see the combined style in the preview. [#215](https://github.com/VisiGrid/VisiGrid/pull/215) · [#216](https://github.com/VisiGrid/VisiGrid/pull/216)
+- **Sheet navigation.** Switching back to a sheet restores its scroll position. Quick Open can be remapped in `keybindings.json`. [#205](https://github.com/VisiGrid/VisiGrid/pull/205) · [#206](https://github.com/VisiGrid/VisiGrid/pull/206)
+- **Number and Currency display.** Large values retain their magnitude when formatted with decimal places. For example, one billion with ten decimal places now displays as `1,000,000,000.0000000000`. [#219](https://github.com/VisiGrid/VisiGrid/pull/219)
+- **Collaboration host.** The host can skip a workbook checksum when the server does not request one for the current edit. [#218](https://github.com/VisiGrid/VisiGrid/pull/218)
+
+## 0.57.0
+
+### Keyboard
+
+- **A searchable list of keyboard shortcuts.** **Help > Keyboard Shortcuts** and the command palette's **Show Keyboard Shortcuts** now open a window listing every shortcut. Type to search by name or by key, and use the sidebar (or Tab and Shift+Tab) to narrow the list to one group such as Edit, Format or Data. Shortcuts you set in `keybindings.json` are listed first, and the link at the bottom opens that file. Before, the palette command only wrote four shortcuts into the status bar and the menu item opened the key tips instead. ([#198](https://github.com/VisiGrid/VisiGrid/issues/198))
+- **Enter and Tab move within a selected range.** With several cells selected, Enter moves down through the range and Tab moves across it, wrapping at the end and keeping the range selected, as in Excel and LibreOffice. Shift+Enter and Shift+Tab go the other way. Hidden and filtered rows are skipped and a merged area is one stop. An edit is written to the active cell only; Ctrl+Enter still fills every selected cell. ([#173](https://github.com/VisiGrid/VisiGrid/issues/173))
+
+### Grid
+
+- **Dragging a selected row's edge resizes every selected row.** All selected rows take the dragged row's new height, and one undo restores them. Dragging an unselected row still resizes only that row. When the selection runs to the bottom of the sheet (Ctrl+A or a whole column), only the rows down to the last one with content, an existing height or on screen are changed, and the status bar says so; empty rows below keep the default height. ([#173](https://github.com/VisiGrid/VisiGrid/issues/173))
+
+### Fixed
+
+- **Row resizing follows the pointer when zoomed.** At 200% zoom a row edge used to move twice as far as the drag.
+
+## 0.56.1
+
+### Fixed
+
+- **The Linux x86_64 app runs on glibc 2.39 and later again.** The 0.56.0 build needed glibc 2.43, so it did not start on Debian 13 and similar systems. Releases are built on Ubuntu 24.04 again, and the build now fails if the requirement rises. The `vgrid` CLI and the aarch64 builds were not affected. ([#183](https://github.com/VisiGrid/VisiGrid/issues/183))
+- **Paste starts at the top-left of the selection.** Pasting into a range selected by dragging up or to the left used to start at the cell where the drag began. Paste, Paste Values, Paste Formulas and Paste Formats now all start at the selection's top-left corner, and the pasted range is selected afterwards. Table view is unchanged. ([#173](https://github.com/VisiGrid/VisiGrid/issues/173), partial fix)
+- **Ctrl+Shift+Arrow extends along the row or column where the selection started.** Extending a multi-row or multi-column selection to the edge of the data used to follow the moving corner's row or column instead. ([#173](https://github.com/VisiGrid/VisiGrid/issues/173), partial fix)
+
+### Excel files
+
+- **Export a password-protected workbook with its password.** After opening a protected Excel file, **File > Export to Excel** asks whether to **Keep Password** or **Export Unprotected**. Keep Password is the default and writes the file encrypted with the password it was opened with (AES-256, SHA-512). The password is held in memory for that window only and is dropped when you close it, load another file, or save to `.sheet`. ([#184](https://github.com/VisiGrid/VisiGrid/issues/184))
+- **Command line:** `vgrid convert` from a protected workbook to `.xlsx` now keeps the password; it used to write an unprotected copy. `--no-encrypt` writes an unprotected copy on purpose. `--encrypt` protects output from an unprotected source, taking the password from `VISIGRID_XLSX_OUTPUT_PASSWORD` or a hidden prompt. Setting that variable when converting a protected workbook changes its password. `vgrid recipe run` accepts the same flags.
+
+Setting or changing a password from the desktop app is not supported yet; use the command line. Protected files written by this version have been checked in LibreOffice and with msoffcrypto-tool, but not yet in Microsoft Excel. If one does not open in Excel with the right password, please report it. `.sheet` files are not encrypted.
+
+## 0.56.0
+
+### Excel files
+
+- **Open password-protected Excel workbooks.** Opening an encrypted `.xlsx`, `.xlsm` or `.xlsb` now asks for the password instead of failing. The file is decrypted in memory; nothing unencrypted is written to disk unless you save or export. Both encryption schemes Excel has used since 2007 are supported, and a wrong password or a damaged file gets its own message. ([#174](https://github.com/VisiGrid/VisiGrid/issues/174))
+- **VisiGrid asks before writing an unencrypted copy.** Save As, export (Excel, CSV, TSV, JSON, PDF) and Print confirm first when the workbook came from a password-protected file. Move to Cloud is unavailable until you save a `.sheet` copy, and the file is left out of session restore.
+- **Command line:** `vgrid` reads the password from the `VISIGRID_XLSX_PASSWORD` environment variable, or prompts for it in a terminal without echoing. There is no `--password` flag, so the password never appears in the process list or shell history. `vgrid serve` does not accept passwords.
+
+Password-protected legacy `.xls` files are not supported; re-save them as `.xlsx`. Saving a workbook with a password is not supported yet. This has been tested most against files encrypted by current tools. If a workbook from Excel 2007 or 2010 does not open with the right password, please report it.
+
+### Grid
+
+- **Limited Grid (optional).** **View → Toggle Limited Grid** shows each sheet as a bounded grid instead of the endless one. A new sheet starts at 20 rows by 11 columns. **+** strips on the bottom and right edges add a row or a column; right-click a strip to add several or to **Shrink to data**. Pressing Enter or Down on a last row that has content adds the next row. Content is never hidden: a paste, fill or spill that runs past the edge grows the grid. This is a view setting only. Formulas, references and exported files are identical with it on or off, and it is off by default. Desktop only for now. ([#175](https://github.com/VisiGrid/VisiGrid/discussions/175))
+- **Insert several rows or columns at once.** The row and column header menus now offer **Insert rows above… / below…** and **Insert columns left… / right…**, which ask how many. The count starts at the number of rows or columns selected, so selecting three and pressing Enter inserts three. **Ctrl+Shift+Enter** (Cmd+Shift+Enter with Mac modifiers) opens the same picker from the keyboard. The whole insert is one undo step.
+
+## 0.55.2
+
+### Fixed
+
+- **Totals report formula errors instead of silently omitting failed cells.** `SUM`, `AVERAGE`, `MIN`, `MAX` and related numeric aggregates now propagate errors from referenced cells, including named ranges, other sheets and spilled values. `COUNT` continues to ignore errors in ranges.
+- **`MROUND` is supported.** Formulas such as `=MROUND(tons_over*89.2,0.01)` round fees to the nearest cent and work during workbook conversion.
+- **Reopening a file cannot restore an old partial total over an unsupported-function error.** Saved error messages also remain errors instead of becoming ordinary text. Valid stored custom-function results are still preserved.
+- **Workbook conversion to `.sheet` keeps every sheet, named ranges and supported layout settings** when no sheet-selection or reshaping options are supplied.
+- **Delete removes the character after the cursor while editing**, and clears selected cell contents in navigation mode. ([#173](https://github.com/VisiGrid/VisiGrid/issues/173), partial fix)
+- **Dragging a selected column's boundary resizes the selected columns together.** Width changes account for zoom and undo as one action, restoring each column's original width. ([#173](https://github.com/VisiGrid/VisiGrid/issues/173), partial fix)
+
+If a workbook was converted with missing `MROUND` results or incomplete totals, reconvert the original workbook with this version. Value-only exports cannot recover missing calculations by themselves.
+
+
+## 0.55.1
+
+### Fixed
+
+- **CLI commands that read values no longer round them to two decimals.** `vgrid diff` reported 0.062 and 0.064 as matching, `vgrid calc '=1/8'` printed `0.12`, and `sheet inspect` and `convert -t json` gave 0.06 for 0.062. The stored values were always exact; these commands read the grid's on-screen text instead. `diff`, `calc` (including `--spill`), `sheet inspect`, `convert -t json` and `-t lines`, and `--where` filters now see every digit, as CSV export has since #65.
+
+## 0.55.0
+
+### Sheets
+
+- **Reorder sheets.** Drag a sheet tab onto another tab to move the sheet there; a marker shows where it will land. **Move Left** and **Move Right** are in the tab's right-click menu and the command palette, and `sheet.move_left` / `sheet.move_right` can be bound in `keybindings.json`. Each move is one undo step, the sheet you are on stays active, formulas keep pointing at the same sheets, and named ranges follow their sheet. ([#38](https://github.com/VisiGrid/VisiGrid/issues/38), [#164](https://github.com/VisiGrid/VisiGrid/pull/164))
+
+### Google Sheets compatibility
+
+- **`QUERY`.** Google's query language over a range or array: `select`, `where`, `group by`, `pivot`, `order by`, `limit`, `offset` and `label`, with `sum`, `avg`, `count`, `min` and `max`. The `format` and `options` clauses and functions VisiGrid lacks are refused with a `#VALUE!` message that names them. ([#157](https://github.com/VisiGrid/VisiGrid/pull/157))
+- **26 more Sheets functions:** `SORTN`, `FLATTEN`, `ARRAY_CONSTRAIN`, `JOIN`, `ISBETWEEN`, `ISEMAIL`, `ISURL`, `EPOCHTODATE`, the `TO_TEXT` / `TO_DATE` / `TO_PERCENT` / `TO_DOLLARS` / `TO_PURE_NUMBER` conversions, and the operator functions `ADD`, `MINUS`, `MULTIPLY`, `DIVIDE`, `EQ`, `NE`, `GT`, `GTE`, `LT`, `LTE`, `UMINUS`, `UPLUS` and `UNARY_PERCENT`. ([#155](https://github.com/VisiGrid/VisiGrid/pull/155))
+- **Google Sheets .xlsx exports calculate again.** Sheets writes formulas Excel can't run as frozen `__xludf.DUMMYFUNCTION` values, which showed `#ERR` in 0.54. Import now restores the original formula, so `FILTER`, `QUERY`, `REGEXMATCH`, `SPLIT`, `UNIQUE` and the rest recalculate and spill as they did in Sheets. Formulas VisiGrid can't run, such as `IMPORTRANGE` and `GOOGLEFINANCE`, keep Google's last value and are listed in the import report. ([#154](https://github.com/VisiGrid/VisiGrid/pull/154), [#156](https://github.com/VisiGrid/VisiGrid/pull/156))
+
+### Fixed
+
+- **Clicking a menu no longer also clicks the grid behind it.** Choosing **Rename** from a sheet tab's menu over the grid confirmed the rename straight away, and over the row headers it selected a row too. Every popup, the format bar's dropdowns and formula autocomplete now keep their clicks. ([#162](https://github.com/VisiGrid/VisiGrid/issues/162), [#163](https://github.com/VisiGrid/VisiGrid/pull/163))
+- **Dates with a two-digit year work in formulas.** Arithmetic on a date stored as text, such as `10/8/26`, gave an error; two-digit years now read as Excel reads them (00–29 is 20xx, 30–99 is 19xx). Arithmetic on text that is not a number or a date is `#VALUE!`, as in Excel, instead of a "Cannot convert" message in the cell. ([#166](https://github.com/VisiGrid/VisiGrid/pull/166))
+- **`vgrid sheet verify` accepts what `vgrid sheet fingerprint` prints.** Verifying a file against its own `v1:` fingerprint reported it as drifted. ([#159](https://github.com/VisiGrid/VisiGrid/pull/159))
+
+### Under the hood
+
+- **GPUI updated to Zed v1.27.0.** ([#165](https://github.com/VisiGrid/VisiGrid/pull/165))
+- **Cell notes sync in live sessions** (engine side): adding, editing and removing a note is a collaboration operation that follows its cell through inserts, deletes and sorts, and undo brings notes back. ([#153](https://github.com/VisiGrid/VisiGrid/pull/153))
+
 ## 0.54.0
 
 ### Import recipes

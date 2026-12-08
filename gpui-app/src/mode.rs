@@ -21,12 +21,14 @@ pub enum Mode {
     Formula,       // Formula entry: grid navigation inserts references
     Command,       // Command palette open
     Comment,       // Cell comment editor
+    CountDialog,   // Insert/add rows or columns
     GoTo,          // Go to cell dialog
     QuickOpen,     // Quick file open (Ctrl+P)
     Find,          // Find in cells (Ctrl+F)
     FontPicker,    // Font selection dialog
     ThemePicker,   // Theme selection dialog
     About,         // About VisiGrid dialog
+    Shortcuts,     // Keyboard Shortcuts window (Help)
     RenameSymbol,  // Rename named range (Ctrl+Shift+R)
     CreateNamedRange,  // Create named range from selection (Ctrl+Shift+N)
     AddCondFormat,     // Add conditional format rule for selection
@@ -58,6 +60,9 @@ pub enum Mode {
     CloudOpen,         // Cloud sheet picker dialog (File > Open Cloud)
     DuckdbImport,      // Read-only table picker and preview
     RecipeBuilder,     // Import recipe builder
+    ExcelExportPassword, // Keep the source password or explicitly export a plain copy
+    ExcelNewPassword,    // Choose a new password for an Excel export
+    PasswordPrompt,    // Password prompt for encrypted Excel workbooks
 }
 
 /// Which menu dropdown is currently open (Excel 2003 style)
@@ -131,7 +136,7 @@ impl Mode {
     }
 
     pub fn is_overlay(&self) -> bool {
-        matches!(self, Mode::Comment | Mode::Command | Mode::GoTo | Mode::QuickOpen | Mode::Find | Mode::FontPicker | Mode::ThemePicker | Mode::About | Mode::RenameSymbol | Mode::CreateNamedRange | Mode::AddCondFormat | Mode::EditDescription | Mode::Tour | Mode::ImpactPreview | Mode::RefactorLog | Mode::ExtractNamedRange | Mode::ImportReport | Mode::CsvImport | Mode::ExportReport | Mode::ExportPdf | Mode::Preferences | Mode::License | Mode::HubPasteToken | Mode::HubLink | Mode::HubPublishConfirm | Mode::ValidationDialog | Mode::AISettings | Mode::ExplainDiff | Mode::PasteSpecial | Mode::ColorPicker | Mode::NumberFormatEditor | Mode::TransformPreview | Mode::ConvertPicker | Mode::CloudOpen | Mode::DuckdbImport | Mode::RecipeBuilder)
+        matches!(self, Mode::CountDialog | Mode::Comment | Mode::Command | Mode::GoTo | Mode::QuickOpen | Mode::Find | Mode::FontPicker | Mode::ThemePicker | Mode::About | Mode::Shortcuts | Mode::RenameSymbol | Mode::CreateNamedRange | Mode::AddCondFormat | Mode::EditDescription | Mode::Tour | Mode::ImpactPreview | Mode::RefactorLog | Mode::ExtractNamedRange | Mode::ImportReport | Mode::CsvImport | Mode::ExportReport | Mode::ExportPdf | Mode::Preferences | Mode::License | Mode::HubPasteToken | Mode::HubLink | Mode::HubPublishConfirm | Mode::ValidationDialog | Mode::AISettings | Mode::ExplainDiff | Mode::PasteSpecial | Mode::ColorPicker | Mode::NumberFormatEditor | Mode::TransformPreview | Mode::ConvertPicker | Mode::CloudOpen | Mode::DuckdbImport | Mode::RecipeBuilder | Mode::PasswordPrompt | Mode::ExcelExportPassword | Mode::ExcelNewPassword)
     }
 
     /// True if this mode has text input active (typing should work normally).
@@ -144,6 +149,7 @@ impl Mode {
                 | Mode::Edit
                 | Mode::Formula
                 | Mode::Preferences    // Default cell dimensions
+                | Mode::CountDialog    // Row/column count
                 | Mode::GoTo           // GoTo cell input
                 | Mode::Find           // Find/Replace input
                 | Mode::Command        // Command palette input
@@ -160,6 +166,7 @@ impl Mode {
                 | Mode::NumberFormatEditor  // Currency symbol input
                 | Mode::DuckdbImport  // Table search
                 | Mode::RecipeBuilder // Column names, filter values
+                | Mode::PasswordPrompt // Encrypted workbook password
         )
     }
 }
