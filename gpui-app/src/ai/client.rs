@@ -119,6 +119,15 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         .any(|prefix| model.starts_with(prefix))
 }
 
+/// Reasoning tokens count toward `max_completion_tokens`, and the plain-text
+/// requests have small limits (500 and 200). For OpenAI's GPT-6 models they
+/// ask for low reasoning effort, so the reply keeps its room. Ask AI and
+/// Analyze stay at the default effort.
+fn plain_text_reasoning_effort(provider: AIProvider, model: &str) -> Option<&'static str> {
+    let model = model.trim().to_ascii_lowercase();
+    (provider == AIProvider::OpenAI && model.starts_with("gpt-6")).then_some("low")
+}
+
 /// Request body for Ask AI and Analyze: JSON output, temperature 0.3, up to 1024 tokens.
 fn build_openai_request(
     provider: AIProvider,
@@ -174,6 +183,9 @@ pub fn plain_chat_request(
     }
     if let Some(max_completion_tokens) = limits.max_completion_tokens {
         body["max_completion_tokens"] = serde_json::json!(max_completion_tokens);
+    }
+    if let Some(effort) = plain_text_reasoning_effort(provider, model) {
+        body["reasoning_effort"] = serde_json::json!(effort);
     }
     body
 }
@@ -763,6 +775,31 @@ mod tests {
             assert_eq!(body["temperature"], 0.3);
             assert!(body.get("max_completion_tokens").is_none());
         }
+    }
+
+    #[test]
+    fn test_plain_chat_request_sends_low_reasoning_effort_only_for_gpt_6() {
+        for max_tokens in [500, 200] {
+            for model in ["gpt-6-luna", "gpt-6.1-terra", "GPT-6.2-Sol"] {
+                let body = plain_chat_request(AIProvider::OpenAI, model, "system", "user", 0.3, max_tokens);
+                assert_eq!(body["reasoning_effort"], "low", "{}", model);
+                assert_eq!(body["max_completion_tokens"], max_tokens, "{}", model);
+            }
+            for model in ["gpt-4o-mini", "gpt-4.1", "gpt-5-mini", "o4-mini"] {
+                let body = plain_chat_request(AIProvider::OpenAI, model, "system", "user", 0.3, max_tokens);
+                assert!(body.get("reasoning_effort").is_none(), "{}", model);
+            }
+            for provider in [AIProvider::Gemini, AIProvider::Grok] {
+                let body = plain_chat_request(provider, provider.default_model(), "system", "user", 0.3, max_tokens);
+                assert!(body.get("reasoning_effort").is_none(), "{:?}", provider);
+                // A gpt-6 name sent to another provider's endpoint gets no OpenAI field either.
+                let body = plain_chat_request(provider, "gpt-6-luna", "system", "user", 0.3, max_tokens);
+                assert!(body.get("reasoning_effort").is_none(), "{:?}", provider);
+            }
+        }
+        // Ask AI and Analyze stay at the default effort.
+        let body = wire(&build_openai_request(AIProvider::OpenAI, "gpt-6-luna", "system", "user"));
+        assert!(body.get("reasoning_effort").is_none());
     }
 
     #[test]
