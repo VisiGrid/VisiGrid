@@ -8,7 +8,7 @@ use visigrid_engine::print_setup::{PrintPaper, PrintScale};
 use visigrid_engine::sheet::Sheet;
 use visigrid_io::json::SheetLayout;
 use visigrid_print::snapshot::{capture, SheetView, Snapshot};
-use visigrid_print::{paginate, AxisItem, PageSettings, GRID_UNIT_PT};
+use visigrid_print::{AxisItem, PageSettings, GRID_UNIT_PT};
 
 use crate::convert::ExcelSheets;
 use crate::{sheet_ops, CliError, Format, PdfPaper, PdfScale};
@@ -126,7 +126,7 @@ pub(crate) fn convert(
         // The app says so in its dialog. Here the sheet still prints.
         if from_file
             && setup.repeat_rows.is_some()
-            && !resolve(&setup).is_ok_and(|s| paginate(&snapshot.layout, &s).is_ok())
+            && !resolve(&setup).is_ok_and(|s| visigrid_print::pdf::plan(&snapshot, &s).is_ok())
         {
             setup.repeat_rows = None;
             dropped_titles.push(sheet.name.clone());
@@ -134,7 +134,8 @@ pub(crate) fn convert(
         // Someone exporting from the app sees the preview and changes the
         // setup when a wide sheet shrinks to nothing. Nobody is looking here,
         // so a sheet with no saved setup and no --scale tries, in order: as
-        // is, landscape, full size across several pages. The first with
+        // is, landscape, full size across several pages (where a column wider
+        // than the page is held to the page and wrapped). The first with
         // readable text wins; failing that, the one with the least small text,
         // and of those the one that prints largest.
         let mut candidates = vec![setup.clone()];
@@ -150,7 +151,7 @@ pub(crate) fn convert(
         let mut first_error = None;
         for candidate in &candidates {
             let settings = resolve(candidate)?;
-            match paginate(&snapshot.layout, &settings) {
+            match visigrid_print::pdf::plan(&snapshot, &settings) {
                 Ok(plan) => {
                     let small = plan.readability().cells_below_threshold;
                     if best.as_ref().is_none_or(|(least, scale, _)| {

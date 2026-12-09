@@ -1,6 +1,8 @@
 //! Searchable vector PDF output with externally shaped Unicode text.
 use crate::snapshot::{PrintCell, Snapshot};
-use crate::{paginate, PageSettings, Rect};
+use crate::{
+    page_body, paginate, Axis, LayoutError, PagePlan, PageSettings, Rect, Scale, EPSILON_PT,
+};
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight, Wrap};
 use krilla::color::rgb;
 use krilla::geom::{PathBuilder, Point};
@@ -58,27 +60,7 @@ pub fn render_sheets(
     if sheets.is_empty() {
         return Err("Nothing to export".into());
     }
-    let mut fonts = FontSystem::new();
-    for data in [
-        include_bytes!("../../../gpui-app/assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf")
-            .as_slice(),
-        include_bytes!("../../../gpui-app/assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf")
-            .as_slice(),
-        include_bytes!("../../../gpui-app/assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf")
-            .as_slice(),
-        include_bytes!(
-            "../../../gpui-app/assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"
-        )
-        .as_slice(),
-    ] {
-        fonts.db_mut().load_font_data(data.to_vec());
-    }
-    fonts.db_mut().set_sans_serif_family("IBM Plex Sans");
-    let families: HashSet<String> = fonts
-        .db()
-        .faces()
-        .flat_map(|f| f.families.iter().map(|(name, _)| name.to_lowercase()))
-        .collect();
+    let mut fonts = Fonts::new();
     let mut font_cache = HashMap::new();
     let mut substituted = HashSet::new();
     let mut document = Document::new();
@@ -88,7 +70,8 @@ pub fn render_sheets(
     let mut clipped_addresses = Vec::new();
     let mut small_text_cells = 0;
     for &(snapshot, settings) in sheets {
-        let plan = paginate(&snapshot.layout, settings).map_err(|e| e.to_string())?;
+        let Fitted { plan, wrapped } =
+            fit(snapshot, settings, &mut fonts).map_err(|e| e.to_string())?;
         pages += plan.pages().len();
         if pages > crate::MAX_PAGES {
             return Err(format!(
@@ -237,13 +220,15 @@ pub fn render_sheets(
                         text_rect.width = next_rect.x + next_rect.width - text_rect.x;
                     }
                 }
+                // A column capped at the page width has the page to itself, so
+                // its cells are never widened above: they wrap as `fit`
+                // measured them.
+                let capped = wrapped[cell.columns.clone()].contains(&true);
                 let requested = f.font_family.as_deref().unwrap_or(&snapshot.default_font);
-                let family = if families.contains(&requested.to_lowercase()) {
-                    requested
-                } else {
+                let family = fonts.family(requested);
+                if family != requested {
                     substituted.insert(requested.to_string());
-                    "IBM Plex Sans"
-                };
+                }
                 if draw_cell(
                     &mut surface,
                     cell,
@@ -251,7 +236,8 @@ pub fn render_sheets(
                     plan.scale() as f32,
                     snapshot.default_size,
                     family,
-                    &mut fonts,
+                    capped || f.text_overflow == TextOverflow::Wrap,
+                    &mut fonts.system,
                     &mut font_cache,
                 )? {
                     clipped.insert(cell.source);
@@ -284,8 +270,9 @@ pub fn render_sheets(
                     },
                     1.0,
                     9.0,
-                    "IBM Plex Sans",
-                    &mut fonts,
+                    PLEX,
+                    false,
+                    &mut fonts.system,
                     &mut font_cache,
                 )?;
             }
@@ -320,6 +307,210 @@ pub fn render_sheets(
         small_text_cells,
         substituted_fonts,
     })
+}
+
+const PLEX: &str = "IBM Plex Sans";
+// Unscaled space between a cell's edges and its text: left and right each,
+// and top and bottom together.
+const PADDING_PT: f32 = 3.0;
+const ROW_INSET_PT: f32 = 2.0;
+
+/// The fonts a document is shaped with: the bundled faces plus the system's.
+struct Fonts {
+    system: FontSystem,
+    families: HashSet<String>,
+}
+
+impl Fonts {
+    fn new() -> Self {
+        let mut system = FontSystem::new();
+        for data in [
+            include_bytes!("../../../gpui-app/assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf")
+                .as_slice(),
+            include_bytes!("../../../gpui-app/assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf")
+                .as_slice(),
+            include_bytes!("../../../gpui-app/assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf")
+                .as_slice(),
+            include_bytes!(
+                "../../../gpui-app/assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"
+            )
+            .as_slice(),
+        ] {
+            system.db_mut().load_font_data(data.to_vec());
+        }
+        system.db_mut().set_sans_serif_family(PLEX);
+        let families = system
+            .db()
+            .faces()
+            .flat_map(|f| f.families.iter().map(|(name, _)| name.to_lowercase()))
+            .collect();
+        Self { system, families }
+    }
+
+    /// The requested family when this machine has it, otherwise the bundled one.
+    fn family<'a>(&self, requested: &'a str) -> &'a str {
+        if self.families.contains(&requested.to_lowercase()) {
+            requested
+        } else {
+            PLEX
+        }
+    }
+}
+
+/// The page plan a sheet prints with: what [`render`] draws and what a caller
+/// should show before rendering. It is [`paginate`] over the captured layout,
+/// with one exception.
+///
+/// A column wider than the page cannot be placed at actual size or a custom
+/// scale, and the fit modes answer by shrinking every column until it fits.
+/// When that is the only obstacle, this plans a derived layout instead; the
+/// snapshot is not changed:
+///
+/// - Each such column is as wide as the page body (less repeated columns), and
+///   every cell in it wraps, whatever its own wrap setting.
+/// - A row grows to hold the wrapped lines of its cells in those columns, up
+///   to one page of body rows. Text past that is cut off and reported as any
+///   clipped cell is.
+/// - Repeated header rows keep their height, and so does a cell merged across
+///   rows: their text wraps in the space they have.
+/// - Rows joined by a merge grow only while the block still fits on a page.
+///
+/// A layout that paginates as captured gets exactly the plan `paginate` gives,
+/// and one that still cannot be placed (a merge wider than the page) fails as
+/// it would there.
+pub fn plan(snapshot: &Snapshot, settings: &PageSettings) -> Result<PagePlan, LayoutError> {
+    match paginate(&snapshot.layout, settings) {
+        Err(LayoutError::CannotFit {
+            axis: Axis::Column, ..
+        }) => fit(snapshot, settings, &mut Fonts::new()).map(|fitted| fitted.plan),
+        plan => plan,
+    }
+}
+
+struct Fitted {
+    plan: PagePlan,
+    /// By visible column: capped at the page width, so its cells wrap.
+    wrapped: Vec<bool>,
+}
+
+fn fit(
+    snapshot: &Snapshot,
+    settings: &PageSettings,
+    fonts: &mut Fonts,
+) -> Result<Fitted, LayoutError> {
+    let captured = &snapshot.layout;
+    let mut wrapped = vec![false; captured.columns.len()];
+    let first = paginate(captured, settings);
+    let scale = match (&first, settings.scale) {
+        (
+            Err(LayoutError::CannotFit {
+                axis: Axis::Column, ..
+            }),
+            Scale::Actual,
+        ) => 1.0,
+        (
+            Err(LayoutError::CannotFit {
+                axis: Axis::Column, ..
+            }),
+            Scale::Custom(scale),
+        ) => scale,
+        // The fit modes always place every column.
+        _ => return first.map(|plan| Fitted { plan, wrapped }),
+    };
+    let (_, body) = page_body(settings);
+    let title_columns = settings.repeat_columns;
+    let title_rows = settings.repeat_rows;
+    let page_width = body.width / scale - offsets(&captured.columns)[title_columns];
+    let page_height = body.height / scale - offsets(&captured.rows)[title_rows];
+    let mut layout = captured.clone();
+    for (column, capped) in layout
+        .columns
+        .iter_mut()
+        .zip(&mut wrapped)
+        .skip(title_columns)
+    {
+        if column.size_pt > page_width + EPSILON_PT {
+            column.size_pt = page_width;
+            *capped = true;
+        }
+    }
+    if !wrapped.contains(&true) {
+        // Only a merge is too wide. Nothing here can place it.
+        return first.map(|plan| Fitted { plan, wrapped });
+    }
+
+    // The height each body row needs for its wrapped cells, measured at the
+    // widths the page plan will give them.
+    let column_offsets = offsets(&layout.columns);
+    let mut needed: Vec<f64> = layout.rows.iter().map(|row| row.size_pt).collect();
+    for cell in &snapshot.cells {
+        let row = cell.rows.start;
+        if cell.text.is_empty()
+            || cell.rows.len() != 1
+            || row < title_rows
+            || !wrapped[cell.columns.clone()].contains(&true)
+        {
+            continue;
+        }
+        let width = (column_offsets[cell.columns.end] - column_offsets[cell.columns.start]) * scale;
+        let requested = cell
+            .format
+            .font_family
+            .as_deref()
+            .unwrap_or(&snapshot.default_font);
+        let family = fonts.family(requested);
+        // An unusable font size is the renderer's error to report.
+        let Ok(shaped) = shape(
+            cell,
+            width,
+            scale as f32,
+            snapshot.default_size,
+            family,
+            true,
+            &mut fonts.system,
+        ) else {
+            continue;
+        };
+        let height = f64::from(shaped.text_height) / scale + f64::from(ROW_INSET_PT);
+        needed[row] = needed[row].max(height);
+    }
+
+    // Pages break between rows but never inside a merge, so rows joined by
+    // merges stand or fall together: a block grows only if it still fits on a
+    // page. A row on its own grows as far as the page and no further.
+    let mut joined = vec![false; layout.rows.len() + 1];
+    for merge in &layout.merges {
+        for boundary in merge.rows.start + 1..merge.rows.end {
+            joined[boundary] = true;
+        }
+    }
+    let mut start = title_rows;
+    while start < layout.rows.len() {
+        let mut end = start + 1;
+        while joined[end] {
+            end += 1;
+        }
+        if end - start == 1 {
+            let row = &mut layout.rows[start];
+            row.size_pt = row.size_pt.max(needed[start].min(page_height));
+        } else if needed[start..end].iter().sum::<f64>() <= page_height {
+            for (row, height) in layout.rows[start..end].iter_mut().zip(&needed[start..end]) {
+                row.size_pt = *height;
+            }
+        }
+        start = end;
+    }
+    paginate(&layout, settings).map(|plan| Fitted { plan, wrapped })
+}
+
+/// Running totals as `paginate` sums them, so a width measured here is the
+/// width `PagePlan::rect` hands the renderer.
+fn offsets(items: &[crate::AxisItem]) -> Vec<f64> {
+    let mut result = vec![0.0];
+    for item in items {
+        result.push(result.last().unwrap() + item.size_pt);
+    }
+    result
 }
 
 fn address(row: usize, col: usize) -> String {
@@ -394,37 +585,39 @@ fn border_line(
     surface.set_stroke(None);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_cell(
-    surface: &mut Surface<'_>,
+struct Shaped {
+    buffer: Buffer,
+    size: f32,
+    width: f32,
+    text_height: f32,
+}
+
+/// Lay out one cell's text in a rectangle `rect_width` wide. `fit` measures
+/// with this and `draw_cell` draws with it, so a row grown to hold wrapped
+/// text holds exactly the lines that are drawn.
+fn shape(
     cell: &PrintCell,
-    rect: Rect,
+    rect_width: f64,
     scale: f32,
     default_size: f32,
     family: &str,
+    wrap: bool,
     fonts: &mut FontSystem,
-    cache: &mut HashMap<cosmic_text::fontdb::ID, Font>,
-) -> Result<bool, String> {
+) -> Result<Shaped, String> {
     let f = &cell.format;
     let size = f.font_size.unwrap_or(default_size) * scale;
     if !size.is_finite() || size <= 0.0 {
         return Err("Invalid cell font size".into());
     }
-    let padding = 3.0 * scale;
-    let width = (rect.width as f32 - padding * 2.0).max(0.01);
-    let height = (rect.height as f32 - 2.0 * scale).max(0.01);
+    let width = (rect_width as f32 - PADDING_PT * scale * 2.0).max(0.01);
     let mut buffer = Buffer::new(fonts, Metrics::new(size, size * 1.2));
     buffer.set_size(Some(width), None);
-    buffer.set_wrap(if f.text_overflow == TextOverflow::Wrap {
-        Wrap::WordOrGlyph
-    } else {
-        Wrap::None
-    });
+    buffer.set_wrap(if wrap { Wrap::WordOrGlyph } else { Wrap::None });
     let attrs = Attrs::new()
         .family(Family::Name(family))
         .weight(if !f.bold {
             Weight::NORMAL
-        } else if family.eq_ignore_ascii_case("IBM Plex Sans") {
+        } else if family.eq_ignore_ascii_case(PLEX) {
             // Match the app's bundled bold face (600); requesting 700 can
             // select an unrelated system fallback despite this family existing.
             Weight::SEMIBOLD
@@ -447,6 +640,35 @@ fn draw_cell(
         .layout_runs()
         .map(|l| l.line_top + l.line_height)
         .fold(0.0, f32::max);
+    Ok(Shaped {
+        buffer,
+        size,
+        width,
+        text_height,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cell(
+    surface: &mut Surface<'_>,
+    cell: &PrintCell,
+    rect: Rect,
+    scale: f32,
+    default_size: f32,
+    family: &str,
+    wrap: bool,
+    fonts: &mut FontSystem,
+    cache: &mut HashMap<cosmic_text::fontdb::ID, Font>,
+) -> Result<bool, String> {
+    let f = &cell.format;
+    let padding = PADDING_PT * scale;
+    let height = (rect.height as f32 - ROW_INSET_PT * scale).max(0.01);
+    let Shaped {
+        buffer,
+        size,
+        width,
+        text_height,
+    } = shape(cell, rect.width, scale, default_size, family, wrap, fonts)?;
     let y_offset = match f.vertical_alignment {
         VerticalAlignment::Top => 0.0,
         VerticalAlignment::Middle => ((height - text_height) / 2.0).max(0.0),

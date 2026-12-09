@@ -10,7 +10,7 @@ use visigrid_engine::{
     sheet::SheetId,
 };
 use visigrid_print::snapshot::{self, Scope, SheetView, Snapshot};
-use visigrid_print::{paginate, AxisItem, PageSettings, GRID_UNIT_PT};
+use visigrid_print::{AxisItem, PageSettings, GRID_UNIT_PT};
 
 pub struct PdfExportState {
     pub settings: PageSettings,
@@ -62,7 +62,7 @@ impl PdfExportState {
         self.page_count = 0;
         self.summary = self.snapshot.as_ref().map_err(Clone::clone).and_then(|s| {
             self.settings = visigrid_print::setup::page_settings(s, &self.setup)?;
-            let plan = paginate(&s.layout, &self.settings).map_err(|e| e.to_string())?;
+            let plan = visigrid_print::pdf::plan(s, &self.settings).map_err(|e| e.to_string())?;
             self.page_count = plan.pages().len();
             self.page_size = plan.page_size();
             let mut summary = format!("{} • {} page{} • {:.0}% scale", s.name, plan.pages().len(), if plan.pages().len() == 1 { "" } else { "s" }, plan.scale()*100.0);
