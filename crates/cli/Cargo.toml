@@ -9,8 +9,16 @@ description = "Command-line interface for VisiGrid spreadsheet operations"
 name = "vgrid"
 path = "src/main.rs"
 
+[features]
+default = ["pdf"]
+# `vgrid convert -t pdf`. Brings in the PDF writer and text shaping the
+# desktop app's Export PDF uses; build with --no-default-features to leave
+# them out.
+pdf = ["dep:visigrid-print"]
+
 [dependencies]
 tempfile = "3"
+visigrid-print = { path = "../print", features = ["pdf"], optional = true }
 visigrid-engine = { path = "../engine" }
 visigrid-io = { path = "../io" }
 visigrid-config = { path = "../config" }

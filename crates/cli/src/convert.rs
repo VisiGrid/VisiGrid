@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use crate::sheet_ops;
-use crate::{CliError, Format, InspectFormat, WhereClause, parse_where, resolve_where_columns, filter_row_indices, resolve_sheet};
+use crate::{CliError, Format, InspectFormat, PdfPaper, PdfScale, WhereClause, parse_where, resolve_where_columns, filter_row_indices, resolve_sheet};
 
 #[derive(clap::Args, Debug, Default)]
 pub(crate) struct XlsxEncryption {
@@ -208,8 +208,14 @@ pub(crate) fn cmd_convert(
     text_columns: Vec<String>,
     banded: bool,
     encryption: XlsxEncryption,
+    paper: Option<PdfPaper>,
+    landscape: bool,
+    scale: Option<PdfScale>,
 ) -> Result<(), CliError> {
     encryption.validate(matches!(to, Format::Xlsx))?;
+    if (paper.is_some() || landscape || scale.is_some()) && !matches!(to, Format::Pdf) {
+        return Err(CliError::args("--paper, --landscape and --scale require -t pdf"));
+    }
     let mut xlsx_options = visigrid_io::xlsx::ImportOptions::default();
     if (parquet_plan || !text_columns.is_empty()) && !matches!(to, Format::Parquet | Format::Duckdb) {
         return Err(CliError::args("--export-plan and --text-column require -t parquet or -t duckdb"));
@@ -250,6 +256,9 @@ pub(crate) fn cmd_convert(
         (Some(path), None) => infer_format(path)?,
         (Some(_), Some(f)) => f, // --from overrides extension
     };
+    if matches!(input_format, Format::Pdf) {
+        return Err(pdf_is_output_only());
+    }
 
     // Validate --sheet is only used with multi-sheet formats
     if sheet_arg.is_some() && !matches!(input_format, Format::Xlsx | Format::Sheet | Format::JsonFull | Format::Duckdb) {
@@ -279,6 +288,17 @@ pub(crate) fn cmd_convert(
         input_format,
         Format::JsonFull | Format::Xlsx | Format::Sheet | Format::Duckdb
     );
+
+    if matches!(to, Format::Pdf) {
+        if banded || !where_clauses.is_empty() || !select_args.is_empty() || rename.is_some() {
+            return Err(CliError::args("-t pdf prints sheets as they are; --where, --select, --rename and --banded do not apply")
+                .with_hint("use --sheet to print one sheet"));
+        }
+        #[cfg(feature = "pdf")]
+        return crate::pdf::convert(input.as_deref(), input_format, workbook_in, sheet_arg.as_deref(), output.as_deref(), paper, landscape, scale, delimiter, csv, &mut xlsx_options, quiet);
+        #[cfg(not(feature = "pdf"))]
+        return Err(CliError::format("this vgrid was built without PDF output"));
+    }
 
     if banded {
         return write_banded(input.as_deref(), input_format, workbook_in, reshaping, to, output.as_deref(), delimiter, csv, quiet);
@@ -692,7 +712,15 @@ pub(crate) fn read_file(path: &PathBuf, format: Format, csv: &visigrid_io::csv::
                 .map_err(|e| CliError::io(e.to_string()))?;
             parse_lines(&content, 0, 0)
         }
+        Format::Pdf => Err(pdf_is_output_only()),
     }
+}
+
+/// vgrid writes PDFs; it does not read them (`vgrid parse statement-pdf` is
+/// the one reader, and it is template-driven).
+fn pdf_is_output_only() -> CliError {
+    CliError::args("pdf is an output format; it cannot be read")
+        .with_hint("for processor statements see: vgrid parse statement-pdf --help")
 }
 
 /// `-t json-full --banded -o DIR`: the workbook as VisiGrid stores it, with
@@ -760,12 +788,30 @@ fn read_workbook_full(
     ),
     CliError,
 > {
+    read_workbook_with_hidden(input, format, xlsx_options).map(|(wb, layouts, active, _)| (wb, layouts, active))
+}
+
+/// `read_workbook_full`, plus the indexes of sheets the file marks hidden.
+/// Only Excel files say; the other formats have no hidden sheets.
+pub(crate) fn read_workbook_with_hidden(
+    input: Option<&std::path::Path>,
+    format: Format,
+    xlsx_options: &mut visigrid_io::xlsx::ImportOptions,
+) -> Result<
+    (
+        visigrid_engine::workbook::Workbook,
+        Vec<visigrid_io::json::SheetLayout>,
+        usize,
+        Vec<usize>,
+    ),
+    CliError,
+> {
     match format {
         Format::Duckdb => {
             let path = input.ok_or_else(|| CliError::args("DuckDB requires file input"))?;
             let wb = visigrid_io::duckdb::import(path, None).map_err(CliError::parse)?;
             let layouts = pad_layouts(Vec::new(), wb.sheet_count());
-            Ok((wb, layouts, 0))
+            Ok((wb, layouts, 0, Vec::new()))
         }
         Format::JsonFull => {
             let content = match input {
@@ -779,7 +825,9 @@ fn read_workbook_full(
                     buf
                 }
             };
-            visigrid_io::json::import_any(&content).map_err(CliError::io)
+            visigrid_io::json::import_any(&content)
+                .map(|(wb, layouts, active)| (wb, layouts, active, Vec::new()))
+                .map_err(CliError::io)
         }
         Format::Xlsx => {
             let path = input.ok_or_else(|| {
@@ -795,7 +843,7 @@ fn read_workbook_full(
                 .collect();
             let active = wb.active_sheet_index();
             let sheet_count = wb.sheets().len();
-            Ok((wb, pad_layouts(layouts, sheet_count), active))
+            Ok((wb, pad_layouts(layouts, sheet_count), active, stats.hidden_sheets))
         }
         Format::Sheet => {
             let path = input.ok_or_else(|| {
@@ -833,7 +881,7 @@ fn read_workbook_full(
                 })
                 .collect();
             let active = wb.active_sheet_index();
-            Ok((wb, layouts, active))
+            Ok((wb, layouts, active, Vec::new()))
         }
         _ => Err(CliError::format(
             "input format does not carry a workbook".to_string(),
@@ -901,6 +949,7 @@ pub(crate) fn read_stdin(format: Format, delimiter: char, csv: &visigrid_io::csv
         Format::Xlsx | Format::Sheet | Format::Parquet | Format::Duckdb => {
             Err(CliError::args("xlsx, sheet, parquet and duckdb formats require file input"))
         }
+        Format::Pdf => Err(pdf_is_output_only()),
     }
 }
 
@@ -1023,6 +1072,8 @@ pub(crate) fn write_format(
         Format::Sheet => Err(CliError::format("sheet format cannot be written to stdout")
             .with_hint("use -o output.sheet to write to a file")),
         Format::Parquet | Format::Duckdb => Err(CliError::format("Typed table output requires the typed export path")),
+        Format::Pdf => Err(CliError::format("pdf output is handled before write_format")
+            .with_hint("this is a bug — please report it")),
     }
 }
 

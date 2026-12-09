@@ -7712,6 +7712,7 @@ dependencies = [
  "visigrid-engine-wasm",
  "visigrid-hub-client",
  "visigrid-io",
+ "visigrid-print",
  "visigrid-protocol",
  "visigrid-recon",
  "visigrid-scripting",

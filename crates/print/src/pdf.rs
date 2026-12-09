@@ -41,10 +41,23 @@ pub fn render_cancellable(
     settings: &PageSettings,
     cancelled: impl Fn() -> bool,
 ) -> Result<PdfOutput, String> {
+    render_sheets(&[(snapshot, settings)], cancelled)
+}
+
+/// One document holding several sheets in order, each starting on a new page
+/// with its own settings and its own "Page n of m" count. The page limit
+/// covers the whole document. With more than one sheet, clipped addresses
+/// carry the sheet name and `scale` is the smallest any sheet needed.
+pub fn render_sheets(
+    sheets: &[(&Snapshot, &PageSettings)],
+    cancelled: impl Fn() -> bool,
+) -> Result<PdfOutput, String> {
     if cancelled() {
         return Err("Export cancelled".into());
     }
-    let plan = paginate(&snapshot.layout, settings).map_err(|e| e.to_string())?;
+    if sheets.is_empty() {
+        return Err("Nothing to export".into());
+    }
     let mut fonts = FontSystem::new();
     for data in [
         include_bytes!("../../../gpui-app/assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf")
@@ -68,222 +81,243 @@ pub fn render_cancellable(
         .collect();
     let mut font_cache = HashMap::new();
     let mut substituted = HashSet::new();
-    let mut clipped = HashSet::new();
-    let cells: HashMap<_, _> = snapshot
-        .cells
-        .iter()
-        .map(|cell| ((cell.rows.start, cell.columns.start), cell))
-        .collect();
     let mut document = Document::new();
-    for (page_index, band) in plan.pages().iter().enumerate() {
-        if cancelled() {
-            return Err("Export cancelled".into());
+    let mut pages = 0;
+    let mut scale = f64::INFINITY;
+    let mut clipped_cells = 0;
+    let mut clipped_addresses = Vec::new();
+    let mut small_text_cells = 0;
+    for &(snapshot, settings) in sheets {
+        let plan = paginate(&snapshot.layout, settings).map_err(|e| e.to_string())?;
+        pages += plan.pages().len();
+        if pages > crate::MAX_PAGES {
+            return Err(format!(
+                "The document would need more than {} pages",
+                crate::MAX_PAGES
+            ));
         }
-        let (width, height) = plan.page_size();
-        let mut page = document.start_page_with(
-            krilla::page::PageSettings::from_wh(width as f32, height as f32)
-                .ok_or("Invalid paper size")?,
-        );
-        let mut surface = page.surface();
-        let mut on_page = Vec::new();
-        for r in (0..settings.repeat_rows).chain(band.rows.clone()) {
-            for c in (0..settings.repeat_columns).chain(band.columns.clone()) {
-                if let Some(cell) = cells.get(&(r, c)) {
-                    if let Some(rect) =
-                        plan.rect(page_index, cell.rows.clone(), cell.columns.clone())
-                    {
-                        on_page.push((*cell, rect));
+        let mut clipped = HashSet::new();
+        let cells: HashMap<_, _> = snapshot
+            .cells
+            .iter()
+            .map(|cell| ((cell.rows.start, cell.columns.start), cell))
+            .collect();
+        for (page_index, band) in plan.pages().iter().enumerate() {
+            if cancelled() {
+                return Err("Export cancelled".into());
+            }
+            let (width, height) = plan.page_size();
+            let mut page = document.start_page_with(
+                krilla::page::PageSettings::from_wh(width as f32, height as f32)
+                    .ok_or("Invalid paper size")?,
+            );
+            let mut surface = page.surface();
+            let mut on_page = Vec::new();
+            for r in (0..settings.repeat_rows).chain(band.rows.clone()) {
+                for c in (0..settings.repeat_columns).chain(band.columns.clone()) {
+                    if let Some(cell) = cells.get(&(r, c)) {
+                        if let Some(rect) =
+                            plan.rect(page_index, cell.rows.clone(), cell.columns.clone())
+                        {
+                            on_page.push((*cell, rect));
+                        }
                     }
                 }
             }
-        }
-        // Gridlines are page decoration, never worksheet borders. Draw them
-        // under fills and explicit borders; merged interiors have no gridlines.
-        if settings.gridlines {
-            surface.set_fill(None);
-            surface.set_stroke(Some(Stroke {
-                paint: rgb::Color::new(180, 180, 180).into(),
-                width: (0.4 * plan.scale() as f32).max(0.25),
-                ..Default::default()
-            }));
+            // Gridlines are page decoration, never worksheet borders. Draw them
+            // under fills and explicit borders; merged interiors have no gridlines.
+            if settings.gridlines {
+                surface.set_fill(None);
+                surface.set_stroke(Some(Stroke {
+                    paint: rgb::Color::new(180, 180, 180).into(),
+                    width: (0.4 * plan.scale() as f32).max(0.25),
+                    ..Default::default()
+                }));
+                for (cell, rect) in &on_page {
+                    if cancelled() {
+                        return Err("Export cancelled".into());
+                    }
+                    if cell.format.background_color.is_none() {
+                        surface.draw_path(&rectangle(*rect)?);
+                    }
+                }
+                surface.set_stroke(None);
+            }
+            // Paint all fills before text. Text overflow can then cross blank cells.
             for (cell, rect) in &on_page {
                 if cancelled() {
                     return Err("Export cancelled".into());
                 }
-                if cell.format.background_color.is_none() {
+                if let Some(color) = cell.format.background_color {
+                    fill(&mut surface, color);
+                    surface.set_stroke(None);
                     surface.draw_path(&rectangle(*rect)?);
                 }
             }
-            surface.set_stroke(None);
-        }
-        // Paint all fills before text. Text overflow can then cross blank cells.
-        for (cell, rect) in &on_page {
-            if cancelled() {
-                return Err("Export cancelled".into());
-            }
-            if let Some(color) = cell.format.background_color {
-                fill(&mut surface, color);
-                surface.set_stroke(None);
-                surface.draw_path(&rectangle(*rect)?);
-            }
-        }
-        for (cell, rect) in &on_page {
-            if cancelled() {
-                return Err("Export cancelled".into());
-            }
-            let f = &cell.format;
-            for (border, start, end) in [
-                (
-                    f.border_top,
-                    (rect.x, rect.y),
-                    (rect.x + rect.width, rect.y),
-                ),
-                (
-                    f.border_bottom,
-                    (rect.x, rect.y + rect.height),
-                    (rect.x + rect.width, rect.y + rect.height),
-                ),
-                (
-                    f.border_left,
-                    (rect.x, rect.y),
-                    (rect.x, rect.y + rect.height),
-                ),
-                (
-                    f.border_right,
-                    (rect.x + rect.width, rect.y),
-                    (rect.x + rect.width, rect.y + rect.height),
-                ),
-            ] {
-                border_line(&mut surface, border, start, end, plan.scale());
-            }
-            if cell.text.is_empty() {
-                continue;
-            }
-            let mut text_rect = *rect;
-            if f.text_overflow == TextOverflow::Overflow
-                && f.alignment == Alignment::Left
-                && cell.columns.len() == 1
-                && cell.rows.len() == 1
-            {
-                for col in cell.columns.end..band.columns.end {
-                    let Some(next) = cells.get(&(cell.rows.start, col)) else {
-                        break;
-                    };
-                    if !next.text.is_empty()
-                        || next.columns.len() != 1
-                        || next.rows.len() != 1
-                        || next.format.background_color.is_some()
-                        || next.format.has_any_border()
-                    {
-                        break;
+            for (cell, rect) in &on_page {
+                if cancelled() {
+                    return Err("Export cancelled".into());
+                }
+                let f = &cell.format;
+                for (border, start, end) in [
+                    (
+                        f.border_top,
+                        (rect.x, rect.y),
+                        (rect.x + rect.width, rect.y),
+                    ),
+                    (
+                        f.border_bottom,
+                        (rect.x, rect.y + rect.height),
+                        (rect.x + rect.width, rect.y + rect.height),
+                    ),
+                    (
+                        f.border_left,
+                        (rect.x, rect.y),
+                        (rect.x, rect.y + rect.height),
+                    ),
+                    (
+                        f.border_right,
+                        (rect.x + rect.width, rect.y),
+                        (rect.x + rect.width, rect.y + rect.height),
+                    ),
+                ] {
+                    border_line(&mut surface, border, start, end, plan.scale());
+                }
+                if cell.text.is_empty() {
+                    continue;
+                }
+                let mut text_rect = *rect;
+                if f.text_overflow == TextOverflow::Overflow
+                    && f.alignment == Alignment::Left
+                    && cell.columns.len() == 1
+                    && cell.rows.len() == 1
+                {
+                    for col in cell.columns.end..band.columns.end {
+                        let Some(next) = cells.get(&(cell.rows.start, col)) else {
+                            break;
+                        };
+                        if !next.text.is_empty()
+                            || next.columns.len() != 1
+                            || next.rows.len() != 1
+                            || next.format.background_color.is_some()
+                            || next.format.has_any_border()
+                        {
+                            break;
+                        }
+                        let Some(next_rect) =
+                            plan.rect(page_index, next.rows.clone(), next.columns.clone())
+                        else {
+                            break;
+                        };
+                        text_rect.width = next_rect.x + next_rect.width - text_rect.x;
                     }
-                    let Some(next_rect) =
-                        plan.rect(page_index, next.rows.clone(), next.columns.clone())
-                    else {
-                        break;
-                    };
-                    text_rect.width = next_rect.x + next_rect.width - text_rect.x;
+                }
+                // Center Across Selection: center over the run of empty Center
+                // Across cells to the right on this page, as the grid draws it.
+                if f.alignment == Alignment::CenterAcrossSelection
+                    && cell.columns.len() == 1
+                    && cell.rows.len() == 1
+                {
+                    for col in cell.columns.end..band.columns.end {
+                        let Some(next) = cells.get(&(cell.rows.start, col)) else {
+                            break;
+                        };
+                        if !next.text.is_empty()
+                            || next.columns.len() != 1
+                            || next.rows.len() != 1
+                            || next.format.alignment != Alignment::CenterAcrossSelection
+                        {
+                            break;
+                        }
+                        let Some(next_rect) =
+                            plan.rect(page_index, next.rows.clone(), next.columns.clone())
+                        else {
+                            break;
+                        };
+                        text_rect.width = next_rect.x + next_rect.width - text_rect.x;
+                    }
+                }
+                let requested = f.font_family.as_deref().unwrap_or(&snapshot.default_font);
+                let family = if families.contains(&requested.to_lowercase()) {
+                    requested
+                } else {
+                    substituted.insert(requested.to_string());
+                    "IBM Plex Sans"
+                };
+                if draw_cell(
+                    &mut surface,
+                    cell,
+                    text_rect,
+                    plan.scale() as f32,
+                    snapshot.default_size,
+                    family,
+                    &mut fonts,
+                    &mut font_cache,
+                )? {
+                    clipped.insert(cell.source);
                 }
             }
-            // Center Across Selection: center over the run of empty Center
-            // Across cells to the right on this page, as the grid draws it.
-            if f.alignment == Alignment::CenterAcrossSelection
-                && cell.columns.len() == 1
-                && cell.rows.len() == 1
-            {
-                for col in cell.columns.end..band.columns.end {
-                    let Some(next) = cells.get(&(cell.rows.start, col)) else {
-                        break;
-                    };
-                    if !next.text.is_empty()
-                        || next.columns.len() != 1
-                        || next.rows.len() != 1
-                        || next.format.alignment != Alignment::CenterAcrossSelection
-                    {
-                        break;
-                    }
-                    let Some(next_rect) =
-                        plan.rect(page_index, next.rows.clone(), next.columns.clone())
-                    else {
-                        break;
-                    };
-                    text_rect.width = next_rect.x + next_rect.width - text_rect.x;
-                }
+            if settings.footer {
+                let footer = PrintCell {
+                    rows: 0..1,
+                    columns: 0..1,
+                    source: (0, 0),
+                    text: format!(
+                        "{}  |  Page {} of {}",
+                        snapshot.name,
+                        page_index + 1,
+                        plan.pages().len()
+                    ),
+                    format: CellFormat {
+                        font_size: Some(9.0),
+                        ..Default::default()
+                    },
+                };
+                draw_cell(
+                    &mut surface,
+                    &footer,
+                    Rect {
+                        x: plan.body().x,
+                        y: plan.body().y + plan.body().height,
+                        width: plan.body().width,
+                        height: 18.0,
+                    },
+                    1.0,
+                    9.0,
+                    "IBM Plex Sans",
+                    &mut fonts,
+                    &mut font_cache,
+                )?;
             }
-            let requested = f.font_family.as_deref().unwrap_or(&snapshot.default_font);
-            let family = if families.contains(&requested.to_lowercase()) {
-                requested
+            surface.finish();
+            page.finish();
+        }
+        scale = scale.min(plan.scale());
+        clipped_cells += clipped.len();
+        small_text_cells += plan.readability().cells_below_threshold;
+        let mut clipped_positions: Vec<_> = clipped.into_iter().collect();
+        clipped_positions.sort_unstable();
+        let room = 10usize.saturating_sub(clipped_addresses.len());
+        clipped_addresses.extend(clipped_positions.into_iter().take(room).map(|(r, c)| {
+            if sheets.len() > 1 {
+                format!("{}!{}", snapshot.name, address(r, c))
             } else {
-                substituted.insert(requested.to_string());
-                "IBM Plex Sans"
-            };
-            if draw_cell(
-                &mut surface,
-                cell,
-                text_rect,
-                plan.scale() as f32,
-                snapshot.default_size,
-                family,
-                &mut fonts,
-                &mut font_cache,
-            )? {
-                clipped.insert(cell.source);
+                address(r, c)
             }
-        }
-        if settings.footer {
-            let footer = PrintCell {
-                rows: 0..1,
-                columns: 0..1,
-                source: (0, 0),
-                text: format!(
-                    "{}  |  Page {} of {}",
-                    snapshot.name,
-                    page_index + 1,
-                    plan.pages().len()
-                ),
-                format: CellFormat {
-                    font_size: Some(9.0),
-                    ..Default::default()
-                },
-            };
-            draw_cell(
-                &mut surface,
-                &footer,
-                Rect {
-                    x: plan.body().x,
-                    y: plan.body().y + plan.body().height,
-                    width: plan.body().width,
-                    height: 18.0,
-                },
-                1.0,
-                9.0,
-                "IBM Plex Sans",
-                &mut fonts,
-                &mut font_cache,
-            )?;
-        }
-        surface.finish();
-        page.finish();
+        }));
     }
     let bytes = document
         .finish()
         .map_err(|e| format!("PDF rendering failed: {e:?}"))?;
     let mut substituted_fonts: Vec<_> = substituted.into_iter().collect();
     substituted_fonts.sort();
-    let mut clipped_positions: Vec<_> = clipped.iter().copied().collect();
-    clipped_positions.sort_unstable();
-    let clipped_addresses = clipped_positions
-        .into_iter()
-        .take(10)
-        .map(|(r, c)| address(r, c))
-        .collect();
     Ok(PdfOutput {
         bytes,
-        pages: plan.pages().len(),
-        scale: plan.scale(),
-        clipped_cells: clipped.len(),
+        pages,
+        scale,
+        clipped_cells,
         clipped_addresses,
-        small_text_cells: plan.readability().cells_below_threshold,
+        small_text_cells,
         substituted_fonts,
     })
 }
@@ -438,6 +472,10 @@ fn draw_cell(
         }),
     );
     surface.push_clip_path(&rectangle(rect)?, &FillRule::NonZero);
+    // Every exit below has to pop the clip first: krilla asserts, when a
+    // page's surface is dropped, that nothing is still pushed, so returning an
+    // error with the clip in place panics instead of reporting the error.
+    let drawn = (|| -> Result<(), String> {
     for run in buffer.layout_runs() {
         let x_offset = match f.alignment {
             Alignment::Right => width - run.line_w,
@@ -515,6 +553,8 @@ fn draw_cell(
             }
         }
     }
+    Ok(())
+    })();
     surface.pop();
-    Ok(clipped)
+    drawn.map(|()| clipped)
 }

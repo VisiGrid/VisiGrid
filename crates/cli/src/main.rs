@@ -15,6 +15,8 @@ mod serve;
 mod share;
 mod mcp;
 mod parse;
+#[cfg(feature = "pdf")]
+mod pdf;
 mod pivot;
 mod recon;
 mod recipe_cmd;
@@ -121,7 +123,9 @@ Examples:
   vgrid convert data.csv -t csv --headers --where 'Status=Pending'
   vgrid convert data.csv -t csv --headers --where 'Amount<0'
   vgrid convert data.csv -t csv --headers --select 'Invoice,Total,Status'
-  vgrid convert data.csv -t csv --headers --select Invoice --select Total")]
+  vgrid convert data.csv -t csv --headers --select Invoice --select Total
+  vgrid convert report.xlsx -t pdf -o report.pdf
+  vgrid convert report.xlsx -t pdf -o summary.pdf --sheet Summary --paper letter")]
     Convert {
         /// Input file (omit to read from stdin)
         input: Option<PathBuf>,
@@ -180,6 +184,20 @@ Examples:
         /// (manifest.json plus bands/<sha256>.band), as VisiGrid stores large sheets
         #[arg(long)]
         banded: bool,
+
+        /// With -t pdf: paper size. Default: the size saved with the sheet, else A4
+        #[arg(long, value_name = "SIZE")]
+        paper: Option<PdfPaper>,
+
+        /// With -t pdf: landscape pages
+        #[arg(long)]
+        landscape: bool,
+
+        /// With -t pdf: page scaling. Default: the sheet's saved setting; a
+        /// sheet with none fits its columns to the page while the text stays
+        /// readable, turning to landscape and then to full size if it would not
+        #[arg(long, value_name = "MODE")]
+        scale: Option<PdfScale>,
 
         /// Suppress stderr notes (e.g. skipped-row counts)
         #[arg(long, short = 'q')]
@@ -1656,6 +1674,27 @@ enum Format {
     Parquet,
     /// Local DuckDB database
     Duckdb,
+    /// Paginated PDF, as File > Export PDF lays it out (output only)
+    Pdf,
+}
+
+/// Page scaling for `convert -t pdf`.
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum PdfScale {
+    /// Shrink so every column fits across one page
+    FitColumns,
+    /// Full size; columns that do not fit continue on further pages
+    Actual,
+    /// Shrink the whole sheet onto one page
+    FitSheet,
+}
+
+/// Paper size for `convert -t pdf`.
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum PdfPaper {
+    A4,
+    Letter,
+    Legal,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -2023,11 +2062,14 @@ fn main() -> ExitCode {
             text_column,
             banded,
             encryption,
+            paper,
+            landscape,
+            scale,
             quiet,
             csv,
         }) => {
             csv.to_options(delimiter).and_then(|csv| {
-                cmd_convert(input, from, to, output, sheet, delimiter, headers, where_clauses, select_args, rename, quiet, &csv, parquet_plan, text_column, banded, encryption)
+                cmd_convert(input, from, to, output, sheet, delimiter, headers, where_clauses, select_args, rename, quiet, &csv, parquet_plan, text_column, banded, encryption, paper, landscape, scale)
             })
         }
         Some(Commands::Calc {
