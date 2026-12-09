@@ -10,6 +10,7 @@ use visigrid_io::json::SheetLayout;
 use visigrid_print::snapshot::{capture, SheetView, Snapshot};
 use visigrid_print::{paginate, AxisItem, PageSettings, GRID_UNIT_PT};
 
+use crate::convert::ExcelSheets;
 use crate::{sheet_ops, CliError, Format, PdfPaper, PdfScale};
 
 // The grid's defaults (gpui-app/src/settings/cell_sizes.rs) and its cell font.
@@ -39,11 +40,11 @@ pub(crate) fn convert(
 
     // A table format is one sheet with the grid's default sizes.
     let single;
-    let (sheets, layouts, hidden): (Vec<&Sheet>, Vec<SheetLayout>, Vec<usize>) = if workbook_in {
-        let (wb, layouts, _, hidden) =
+    let (sheets, layouts, excel): (Vec<&Sheet>, Vec<SheetLayout>, ExcelSheets) = if workbook_in {
+        let (wb, layouts, _, excel) =
             crate::convert::read_workbook_with_hidden(input, input_format, xlsx_options)?;
         single = wb;
-        (single.sheets().iter().collect(), layouts, hidden)
+        (single.sheets().iter().collect(), layouts, excel)
     } else {
         let sheet = match input {
             Some(path) => {
@@ -52,8 +53,9 @@ pub(crate) fn convert(
             None => crate::convert::read_stdin(input_format, delimiter, csv, 0, 0)?,
         };
         single = visigrid_engine::workbook::Workbook::from_sheets(vec![sheet], 0);
-        (single.sheets().iter().collect(), vec![SheetLayout::default()], Vec::new())
+        (single.sheets().iter().collect(), vec![SheetLayout::default()], ExcelSheets::default())
     };
+    let hidden = &excel.hidden;
 
     // --sheet prints exactly that sheet, hidden or not: asking for it by name
     // is asking to see it. Otherwise hidden sheets stay out, as they stay out
@@ -70,13 +72,16 @@ pub(crate) fn convert(
     let default_layout = SheetLayout::default();
     let mut pages: Vec<(Snapshot, PageSettings)> = Vec::new();
     let mut skipped = Vec::new();
+    let mut dropped_titles = Vec::new();
     for &index in &wanted {
         let sheet = sheets[index];
         let layout = layouts.get(index).unwrap_or(&default_layout);
         let mut setup = sheet.print_setup.clone();
         // A sheet nobody set up for printing gets page numbers, so the pages
-        // of a multi-sheet file say which sheet they belong to.
-        let unset = setup.is_default();
+        // of a multi-sheet file say which sheet they belong to. Page setup
+        // read from an Excel file is somebody's, even when it equals ours.
+        let from_file = excel.page_setup.contains(&index);
+        let unset = setup.is_default() && !from_file;
         if unset {
             setup.page_numbers = true;
         }
@@ -116,6 +121,16 @@ pub(crate) fn convert(
             visigrid_print::setup::page_settings(&snapshot, setup)
                 .map_err(|e| CliError::format(format!("sheet {:?}: {e}", sheet.name)))
         };
+        // Excel repeats any band of rows; here they must be the top rows of
+        // what prints, and hidden rows or merges can break that after import.
+        // The app says so in its dialog. Here the sheet still prints.
+        if from_file
+            && setup.repeat_rows.is_some()
+            && !resolve(&setup).is_ok_and(|s| paginate(&snapshot.layout, &s).is_ok())
+        {
+            setup.repeat_rows = None;
+            dropped_titles.push(sheet.name.clone());
+        }
         // Someone exporting from the app sees the preview and changes the
         // setup when a wide sheet shrinks to nothing. Nobody is looking here,
         // so a sheet with no saved setup and no --scale tries, in order: as
@@ -181,6 +196,13 @@ pub(crate) fn convert(
         let hidden_left_out = if sheet_arg.is_none() { hidden.len() } else { 0 };
         if hidden_left_out > 0 {
             eprintln!("note: {hidden_left_out} hidden sheet(s) left out; name one with --sheet to print it");
+        }
+        // What the file's own page setup asked for and did not get.
+        for warning in &excel.page_setup_warnings {
+            eprintln!("note: {warning}");
+        }
+        for name in &dropped_titles {
+            eprintln!("note: sheet {name:?}: the file's repeated header rows are not the top rows of what prints; they do not repeat");
         }
         if !skipped.is_empty() {
             eprintln!("note: empty sheet(s) left out: {}", skipped.join(", "));

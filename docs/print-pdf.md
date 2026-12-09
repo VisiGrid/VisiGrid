@@ -375,10 +375,68 @@ as File > Export PDF prints it.
   Korean, Arabic) need a system font that covers them.
 - Charts and images are not printed, as in the app.
 
-Not read from Excel files: their own page setup (paper, print area, print
-titles). Such a sheet is treated as having no saved setup.
+An Excel file's own page setup is read on import (next section), so such a
+sheet prints the way its author set it up, with no flags. What the file asks
+for and VisiGrid cannot do is listed on stderr as a note.
 
 A build without PDF output: `cargo build -p visigrid-cli --no-default-features`.
+
+## Excel page setup
+
+Opening an `.xlsx` or `.xlsm` reads each sheet's page setup into its saved
+print setup, so Export PDF and `vgrid convert -t pdf` start from what the
+author chose:
+
+| In the file | Becomes |
+| --- | --- |
+| `_xlnm.Print_Area`, one range | Print area |
+| `_xlnm.Print_Titles`, rows | Repeated header rows |
+| `<pageSetup paperSize>` 1, 5, 9 (absent is 1) | Letter, Legal, A4 |
+| `<pageSetup orientation>` | Portrait or landscape |
+| `fitToPage`, 1 wide by any number tall | Fit columns |
+| `fitToPage`, 1 wide by 1 tall | Fit sheet |
+| No `fitToPage` | Actual size |
+| `<printOptions gridLines>` | Print gridlines |
+
+A sheet counts as set up only when its file states something other than the
+defaults: a print area, repeated rows or columns, landscape, fit-to-page, a
+scale other than 100%, gridlines, or a paper other than Letter and A4. A bare
+`<pageSetup>` does not count. LibreOffice writes one on every sheet and Excel
+on every sheet that was printed once, and treating those as set up would take
+the default fit-columns setup away from files nobody set up.
+
+A sheet that is set up gets Excel's reading of what it leaves unsaid: Letter,
+portrait and actual size are Excel's defaults, not VisiGrid's A4 and fit
+columns. A sheet that is not set up keeps the default setup, as before; a
+Letter-only or A4-only statement on such a sheet is not applied.
+
+What has no equivalent is reported as an import warning and never stops the
+import:
+
+- Another paper size prints on A4.
+- A custom percentage prints at actual size. So does fitting to a page count
+  other than one wide; one wide by several tall prints as fit columns.
+- A print area made of several ranges is not used at all and the whole sheet
+  prints. Taking the first range would leave out cells the author meant to print.
+- A print area of whole rows or columns is read as the cells in use at import.
+- Repeated columns do not repeat. Repeated rows repeat only when they are the
+  top rows of what prints (see Repeat top rows above); Excel also allows a band
+  further down, which is dropped.
+- Headers, footers, margins, page order, centering and manual page breaks are
+  not read. Page numbers stay off.
+
+Saving as `.xlsx` writes the setup back: paper, orientation, scaling,
+gridlines, print area and repeated rows. Page numbers are not written, because
+Excel keeps them in a header or footer rather than a setting. A sheet with the
+default setup is written with no page setup at all. One setup cannot come
+back: actual size, portrait, Letter or A4 and nothing else is what a bare
+`<pageSetup>` says, so it reopens as the default, and the export warns.
+
+`vgrid convert -t pdf` treats a setup read from the file as saved even when it
+equals the default, so it never swaps in its own scaling. If the file's
+repeated rows turn out not to be the top rows that print (a hidden first row,
+say), the command prints the sheet without them and says so; the app shows the
+same condition as an error in the Export PDF dialog.
 
 ## Remaining print roadmap
 
@@ -389,7 +447,9 @@ A build without PDF output: `cargo build -p visigrid-cli --no-default-features`.
 3. Exact shared formatting semantics for all grid cases (including center across
    selection and extent growth from text spill), richer clipping locations and
    blank-page diagnostics.
-4. XLSX print-setup import/export and macOS/Windows print integration.
+4. macOS/Windows print integration. XLSX print setup is read and written (see
+   Excel page setup); still unread are headers and footers, margins, custom
+   scale percentages, several print ranges and other paper sizes.
 5. Platform QA for font resolution, bidi/CJK output, save dialogs, cancellation,
    and replacement on macOS and Windows. Linux test results do not qualify them.
 
