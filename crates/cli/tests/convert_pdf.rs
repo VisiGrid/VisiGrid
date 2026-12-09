@@ -86,6 +86,44 @@ fn a_wide_sheet_stays_readable_unless_told_to_fit() {
     assert!(stderr(&out).contains("print smaller than"), "{}", stderr(&out));
 }
 
+// fixtures/pdf_wide_column.xlsx: eleven columns and thirteen rows, with column
+// E ("Description") about 1,200pt wide and holding a few sentences in some
+// rows. No column that wide fits a page.
+#[test]
+fn one_column_wider_than_the_page_does_not_shrink_the_sheet() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("tickets.pdf");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf_wide_column.xlsx");
+    let base = ["convert", path.to_str().unwrap(), "-t", "pdf", "-o", pdf.to_str().unwrap()];
+
+    // Full size can place the sheet: E is held to the page and wrapped, the
+    // rows growing to hold it, so nothing is cut off and nothing is small.
+    let mut actual = base.to_vec();
+    actual.extend(["--scale", "actual"]);
+    let out = vgrid(&actual);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let full_size = counts(&out);
+    assert!(full_size.1 > 1, "{}", stderr(&out));
+    assert!(!stderr(&out).contains("print smaller than"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("cut off"), "{}", stderr(&out));
+
+    // Left alone, the sheet ends up at full size: both fits shrink it below
+    // 8pt, and full size is the first layout that does not.
+    let out = vgrid(&base);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(counts(&out), full_size, "{}", stderr(&out));
+    assert!(!stderr(&out).contains("print smaller than"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("cut off"), "{}", stderr(&out));
+
+    // Fitting is still there for whoever asks, and still says what it costs.
+    let mut fit = base.to_vec();
+    fit.extend(["--scale", "fit-columns"]);
+    let out = vgrid(&fit);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(counts(&out), (1, 1));
+    assert!(stderr(&out).contains("print smaller than"), "{}", stderr(&out));
+}
+
 #[test]
 fn a_table_file_prints_as_one_sheet_and_quiet_says_nothing() {
     let dir = tempfile::tempdir().unwrap();

@@ -65,6 +65,8 @@ destination, and saving the PDF. The successful-export action reads **Export aga
   available. Other scripts depend on locally installed fallback fonts; missing
   glyphs fail instead of silently producing tofu. Missing requested families are
   reported. Text wraps within existing row heights; export never resizes the sheet.
+  The one exception is a column wider than the page, below: its rows are taller
+  on paper, and the sheet itself is still untouched.
 - Explicit fills, font styling, alignment, borders, wrapped text, merges, and
   left-aligned overflow are rendered. Semantic styles use a light paper palette;
   desktop selection and theme backgrounds are omitted. Printed gridlines are a
@@ -78,6 +80,39 @@ destination, and saving the PDF. The successful-export action reads **Export aga
   Rasterization runs in the background and cannot be interrupted mid-page; stale
   results are discarded. Unsupported rendering elements produce a visible preview
   error instead of an incomplete image; the generated PDF can still be exported.
+
+### A column wider than the page
+
+At Actual size a column wider than the page body cannot be placed on any page.
+Fit columns and Fit sheet place it by shrinking the whole sheet until it fits,
+which leaves every other column too small to read. So at Actual size (and at a
+custom scale) such a column is printed as wide as the page body, less any
+repeated columns, with its text wrapped:
+
+- It applies only when a column would otherwise not fit. A sheet that paginates
+  as captured prints exactly as before, and the fit modes are unchanged.
+- Every cell in that column wraps, whatever its own wrap setting. The column has
+  a page to itself (beside any repeated columns); the other columns keep their widths and continue on the
+  pages before and after it.
+- A row grows to hold the wrapped lines. Page breaks are cut from the grown
+  heights, and the renderer wraps with the same shaping the heights were
+  measured with.
+- A row grows to one page of body rows at most. Text past that is cut off and
+  reported with the other clipped cells.
+- Repeated header rows keep their height, since growing them would take the
+  space from every page. A header too long for its row is cut off and reported.
+- A cell merged down several rows keeps its height too (which of its rows
+  should grow is a guess); its text wraps in the height it has. Rows that
+  another column's merge joins cannot be split across pages, so they grow only
+  while the block still fits on one page.
+- A merge joining the wide column to another column is wider than the page
+  whatever the column is held to. That sheet fails at Actual size as before,
+  naming the merged columns; use a fit mode.
+
+The captured snapshot is not changed. `visigrid_print::pdf::plan` derives the
+layout and returns the page plan the renderer draws; the preview summary and
+the command line both read it, so they agree with the exported pages.
+`paginate` itself still only paginates what it is given.
 
 This is an incremental export milestone, not the full print specification.
 Margins are fixed at 0.5 inches; there is no workbook-wide
@@ -162,7 +197,9 @@ filesystem dependency. It paginates a caller-supplied immutable visible layout.
   dimension. Fits below that limit fail rather than silently violating the fit.
 - Breaks occur between whole rows/columns and never cross a merge. Merge spans
   combine transitively on an axis. An indivisible group larger than the available
-  body fails with its visible positions instead of clipping or looping.
+  body fails with its visible positions instead of clipping or looping. (The PDF
+  path first holds a lone too-wide column to the page; see "A column wider than
+  the page". Pagination never resizes its input.)
 - Repeated titles are leading visible axis counts. They consume space on every
   page and occur only once per page. A title boundary cannot cross a merge, and
   titles must leave both a body position and physical space for it.
@@ -363,7 +400,8 @@ as File > Export PDF prints it.
 - **A sheet with no saved setup** gets A4, page numbers, and the first of these
   that keeps its text at 8pt or more: columns fitted to a portrait page, columns
   fitted to a landscape page, full size with columns continuing on further
-  pages. When none does, it takes the one with the least small text. In the app
+  pages. Full size holds a column wider than the page to the page and wraps it,
+  so one very wide column no longer forces the shrunken layout. When none does, it takes the one with the least small text. In the app
   a person sees the preview and chooses; here nobody is looking.
 - **Limits.** 1,000 pages for the whole document and 1,000,000 cell positions a
   sheet. Past either the command fails and writes nothing.
@@ -388,7 +426,8 @@ A build without PDF output: `cargo build -p visigrid-cli --no-default-features`.
 2. Editable page layout and manual page breaks, with matching pagination semantics.
 3. Exact shared formatting semantics for all grid cases (including center across
    selection and extent growth from text spill), richer clipping locations and
-   blank-page diagnostics.
+   blank-page diagnostics. A merge that joins a too-wide column to its
+   neighbours still cannot print at Actual size.
 4. XLSX print-setup import/export and macOS/Windows print integration.
 5. Platform QA for font resolution, bidi/CJK output, save dialogs, cancellation,
    and replacement on macOS and Windows. Linux test results do not qualify them.
