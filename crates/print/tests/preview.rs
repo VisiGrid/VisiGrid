@@ -199,3 +199,15 @@ fn several_sheets_share_one_document_and_name_their_clipped_cells() {
     assert_eq!(both.clipped_addresses, vec!["Two!A1".to_string()]);
     assert!(pdf::render_sheets(&[], || false).is_err());
 }
+
+#[test]
+fn text_no_font_can_draw_is_an_error_not_a_crash() {
+    // U+10FFFD is a private-use code point no installed font draws. The error
+    // comes from inside the cell's clip; it used to leave the clip pushed and
+    // krilla panicked when the page was dropped.
+    let mut sheet = Sheet::new(SheetId(1), 2, 2);
+    sheet.set_value(0, 0, "\u{10FFFD}");
+    let snapshot = capture(&sheet, &view(), None, "IBM Plex Sans", 11.0).unwrap();
+    let err = pdf::render(&snapshot, &settings(false)).unwrap_err();
+    assert!(err.contains("row 1, column 1"), "{err}");
+}

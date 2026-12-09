@@ -2,7 +2,7 @@
 //
 // fixtures/pdf_sheets.xlsx holds five sheets: Invoice (two pages of rows, one
 // row hidden), Wide (30 columns), Secret (hidden, holds "HIDDEN-MARKER"),
-// Empty, and Notes.
+// Empty, and Notes (Latin text only: CI runners have no CJK font).
 //
 // Run with: cargo test -p visigrid-cli --test convert_pdf
 #![cfg(feature = "pdf")]

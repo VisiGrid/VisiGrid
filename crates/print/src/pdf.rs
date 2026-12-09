@@ -472,6 +472,10 @@ fn draw_cell(
         }),
     );
     surface.push_clip_path(&rectangle(rect)?, &FillRule::NonZero);
+    // Every exit below has to pop the clip first: krilla asserts, when a
+    // page's surface is dropped, that nothing is still pushed, so returning an
+    // error with the clip in place panics instead of reporting the error.
+    let drawn = (|| -> Result<(), String> {
     for run in buffer.layout_runs() {
         let x_offset = match f.alignment {
             Alignment::Right => width - run.line_w,
@@ -549,6 +553,8 @@ fn draw_cell(
             }
         }
     }
+    Ok(())
+    })();
     surface.pop();
-    Ok(clipped)
+    drawn.map(|()| clipped)
 }
