@@ -340,6 +340,46 @@ Strict lint verification: `cargo clippy -p visigrid-print --all-features
 --all-targets --no-deps -- -D warnings` passed. Existing warnings in dependency
 crates are outside this targeted lint check.
 
+## From the command line
+
+`vgrid convert -t pdf` writes the same pages without opening the app:
+
+```sh
+vgrid convert report.xlsx -t pdf -o report.pdf
+vgrid convert report.xlsx -t pdf -o summary.pdf --sheet Summary --paper letter
+```
+
+It reads whatever `vgrid convert` reads (`.xlsx`, `.xls`, `.ods`, `.sheet`,
+json-full, CSV, TSV) and uses the capture and renderer above, so a sheet prints
+as File > Export PDF prints it.
+
+- **Sheets.** Every sheet goes into one document, each starting on a new page.
+  Sheets an Excel file marks hidden are left out, and so are empty sheets; the
+  command says how many. `--sheet NAME` prints exactly that sheet, hidden or
+  not. Hidden rows and columns never print.
+- **Page setup.** A sheet's saved setup (paper, orientation, scaling, gridlines,
+  page numbers, print area, repeated header rows) is used as saved. `--paper`,
+  `--landscape` and `--scale` override it for every sheet printed.
+- **A sheet with no saved setup** gets A4, page numbers, and the first of these
+  that keeps its text at 8pt or more: columns fitted to a portrait page, columns
+  fitted to a landscape page, full size with columns continuing on further
+  pages. When none does, it takes the one with the least small text. In the app
+  a person sees the preview and chooses; here nobody is looking.
+- **Limits.** 1,000 pages for the whole document and 1,000,000 cell positions a
+  sheet. Past either the command fails and writes nothing.
+- **Notes on stderr** name cells whose text is cut off and count cells that
+  print below 8pt. `-q` silences them. The exit status is 0 either way.
+- **Fonts.** IBM Plex Sans is built in, so a machine with no fonts installed
+  still produces text. A font the sheet names is used when the machine has it
+  and replaced by Plex when it does not. Scripts Plex lacks (Chinese, Japanese,
+  Korean, Arabic) need a system font that covers them.
+- Charts and images are not printed, as in the app.
+
+Not read from Excel files: their own page setup (paper, print area, print
+titles). Such a sheet is treated as having no saved setup.
+
+A build without PDF output: `cargo build -p visigrid-cli --no-default-features`.
+
 ## Remaining print roadmap
 
 1. Arbitrary repeated-row ranges and repeated columns, custom margins/scale,

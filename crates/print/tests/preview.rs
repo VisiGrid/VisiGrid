@@ -173,3 +173,29 @@ fn a_16pt_title_in_a_default_row_is_not_reported_clipped() {
     assert_eq!(run(21.0, 16.0), 0, "16pt fits a 21pt row");
     assert_eq!(run(21.0, 28.0), 1, "28pt does not");
 }
+
+#[test]
+fn several_sheets_share_one_document_and_name_their_clipped_cells() {
+    use visigrid_engine::sheet::{Sheet, SheetId};
+    let snapshot = |name: &str, text: &str| {
+        let mut sheet = Sheet::new_with_name(SheetId(1), 4, 2, name);
+        sheet.set_value(0, 0, text);
+        sheet.set_value(0, 1, "x");
+        let view = SheetView {
+            rows: vec![AxisItem { source_index: 0, size_pt: 20.0 }],
+            columns: (0..2).map(|c| AxisItem { source_index: c, size_pt: 40.0 }).collect(),
+        };
+        capture(&sheet, &view, None, "IBM Plex Sans", 11.0).unwrap()
+    };
+    let (first, second) = (snapshot("One", "short"), snapshot("Two", "far too long to fit in forty points"));
+    let settings = PageSettings { scale: Scale::Actual, ..Default::default() };
+
+    let alone = pdf::render(&second, &settings).unwrap();
+    assert_eq!((alone.pages, alone.clipped_addresses.clone()), (1, vec!["A1".to_string()]));
+
+    let both = pdf::render_sheets(&[(&first, &settings), (&second, &settings)], || false).unwrap();
+    assert_eq!(both.pages, 2);
+    assert_eq!(both.clipped_cells, 1);
+    assert_eq!(both.clipped_addresses, vec!["Two!A1".to_string()]);
+    assert!(pdf::render_sheets(&[], || false).is_err());
+}

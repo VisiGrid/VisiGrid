@@ -65,6 +65,10 @@ pub struct ImportResult {
     pub sheet_stats: Vec<SheetStats>,
     /// Count of sheets imported
     pub sheets_imported: usize,
+    /// Indexes of sheets the file marks hidden or very hidden. They are still
+    /// imported; a caller that shows the workbook to someone else (PDF
+    /// export) leaves them out.
+    pub hidden_sheets: Vec<usize>,
     /// Total cells imported
     pub cells_imported: usize,
     /// Total formulas imported
@@ -715,6 +719,12 @@ pub fn import_bytes_with_options_typed(
     if sheet_names.is_empty() {
         return Err(ImportError::Other("Excel file contains no sheets".to_string()));
     }
+    result.hidden_sheets = workbook
+        .sheets_metadata()
+        .iter()
+        .filter(|s| s.visible != calamine::SheetVisible::Visible)
+        .filter_map(|s| sheet_names.iter().position(|n| *n == s.name))
+        .collect();
 
     let mut total_cells = 0;
     let mut hit_cell_limit = false;
