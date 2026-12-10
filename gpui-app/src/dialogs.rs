@@ -2113,21 +2113,14 @@ fn call_diff_summary_ai(config: &visigrid_config::ai::ResolvedAIConfig, prompt: 
     let api_key = config.api_key.as_ref().ok_or("API key not configured")?;
 
     // Build request (simpler than Ask AI - just want plain text response)
-    let request = serde_json::json!({
-        "model": config.model,
-        "messages": [
-            {
-                "role": "system",
-                "content": "You are a spreadsheet assistant. Summarize changes concisely. No suggestions or formulas - just describe what changed."
-            },
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
-        "temperature": 0.3,
-        "max_tokens": 500
-    });
+    let request = crate::ai::plain_chat_request(
+        config.provider,
+        &config.model,
+        "You are a spreadsheet assistant. Summarize changes concisely. No suggestions or formulas - just describe what changed.",
+        prompt,
+        0.3,
+        500,
+    );
 
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -2227,21 +2220,14 @@ fn call_entry_explanation_ai(
 
     let api_key = config.api_key.as_ref().ok_or("API key not configured")?;
 
-    let request = serde_json::json!({
-        "model": config.model,
-        "messages": [
-            {
-                "role": "system",
-                "content": "You are a spreadsheet assistant. Explain cell changes concisely. No suggestions or edits - just describe what happened."
-            },
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
-        "temperature": 0.3,
-        "max_tokens": 200
-    });
+    let request = crate::ai::plain_chat_request(
+        config.provider,
+        &config.model,
+        "You are a spreadsheet assistant. Explain cell changes concisely. No suggestions or edits - just describe what happened.",
+        prompt,
+        0.3,
+        200,
+    );
 
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
