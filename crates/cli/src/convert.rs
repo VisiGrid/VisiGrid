@@ -791,8 +791,18 @@ fn read_workbook_full(
     read_workbook_with_hidden(input, format, xlsx_options).map(|(wb, layouts, active, _)| (wb, layouts, active))
 }
 
-/// `read_workbook_full`, plus the indexes of sheets the file marks hidden.
-/// Only Excel files say; the other formats have no hidden sheets.
+/// What only an Excel file says about its sheets. Empty for the other formats.
+#[derive(Default)]
+pub(crate) struct ExcelSheets {
+    /// Indexes of sheets the file marks hidden.
+    pub hidden: Vec<usize>,
+    /// Indexes of sheets whose print setup came from the file's page setup.
+    pub page_setup: Vec<usize>,
+    /// Page setup the file asks for that could not be honoured.
+    pub page_setup_warnings: Vec<String>,
+}
+
+/// `read_workbook_full`, plus what an Excel file says about its sheets.
 pub(crate) fn read_workbook_with_hidden(
     input: Option<&std::path::Path>,
     format: Format,
@@ -802,7 +812,7 @@ pub(crate) fn read_workbook_with_hidden(
         visigrid_engine::workbook::Workbook,
         Vec<visigrid_io::json::SheetLayout>,
         usize,
-        Vec<usize>,
+        ExcelSheets,
     ),
     CliError,
 > {
@@ -811,7 +821,7 @@ pub(crate) fn read_workbook_with_hidden(
             let path = input.ok_or_else(|| CliError::args("DuckDB requires file input"))?;
             let wb = visigrid_io::duckdb::import(path, None).map_err(CliError::parse)?;
             let layouts = pad_layouts(Vec::new(), wb.sheet_count());
-            Ok((wb, layouts, 0, Vec::new()))
+            Ok((wb, layouts, 0, ExcelSheets::default()))
         }
         Format::JsonFull => {
             let content = match input {
@@ -826,7 +836,7 @@ pub(crate) fn read_workbook_with_hidden(
                 }
             };
             visigrid_io::json::import_any(&content)
-                .map(|(wb, layouts, active)| (wb, layouts, active, Vec::new()))
+                .map(|(wb, layouts, active)| (wb, layouts, active, ExcelSheets::default()))
                 .map_err(CliError::io)
         }
         Format::Xlsx => {
@@ -843,7 +853,12 @@ pub(crate) fn read_workbook_with_hidden(
                 .collect();
             let active = wb.active_sheet_index();
             let sheet_count = wb.sheets().len();
-            Ok((wb, pad_layouts(layouts, sheet_count), active, stats.hidden_sheets))
+            let excel = ExcelSheets {
+                hidden: stats.hidden_sheets,
+                page_setup: stats.page_setup_sheets,
+                page_setup_warnings: stats.page_setup_warnings,
+            };
+            Ok((wb, pad_layouts(layouts, sheet_count), active, excel))
         }
         Format::Sheet => {
             let path = input.ok_or_else(|| {
@@ -881,7 +896,7 @@ pub(crate) fn read_workbook_with_hidden(
                 })
                 .collect();
             let active = wb.active_sheet_index();
-            Ok((wb, layouts, active, Vec::new()))
+            Ok((wb, layouts, active, ExcelSheets::default()))
         }
         _ => Err(CliError::format(
             "input format does not carry a workbook".to_string(),
