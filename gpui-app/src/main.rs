@@ -547,7 +547,7 @@ fn open_file_urls(urls: Vec<String>, cx: &mut App) {
                 entity
             },
         )
-        .ok();
+        .detach_and_log_err(cx);
     }
 }
 
@@ -664,7 +664,7 @@ fn main() {
 
             cx.open_window(
                 build_window_options(WindowBounds::Windowed(bounds)),
-                |window, cx| {
+                move |window, cx| {
                     let window_id = cx.update_global::<SessionManager, _>(|mgr, _| mgr.next_window_id());
                     let entity = cx.new(|cx| {
                         let mut app = Spreadsheet::new(window, cx);
@@ -697,7 +697,7 @@ fn main() {
                     entity
                 },
             )
-            .ok(); // Ignore error if window creation fails
+            .detach_and_log_err(cx);
         });
 
         // Set up OpenFile handler at App level so it works even when no windows are open
@@ -715,7 +715,8 @@ fn main() {
                 let work_area = get_work_area(cx);
                 let bounds = compute_window_bounds(None, work_area);
 
-                if let Ok(window_handle) = cx.open_window(
+                // gpui 0.3 open_window returns a Task; await it before dispatching OpenFile.
+                let open_task = cx.open_window(
                     build_window_options(WindowBounds::Windowed(bounds)),
                     |window, cx| {
                         let window_id = cx.update_global::<SessionManager, _>(|mgr, _| mgr.next_window_id());
@@ -730,13 +731,19 @@ fn main() {
                         });
                         entity
                     },
-                ) {
-                    // Now dispatch OpenFile to the newly created window
-                    window_handle.update(cx, |_, window, cx| {
-                        cx.dispatch_action(&actions::OpenFile);
-                        let _ = window; // silence unused warning
-                    }).ok();
-                }
+                );
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    if let Ok(window_handle) = open_task.await {
+                        // Now dispatch OpenFile to the newly created window
+                        cx.update(|cx| {
+                            window_handle.update(cx, |_, window, cx| {
+                                cx.dispatch_action(&actions::OpenFile);
+                                let _ = window; // silence unused warning
+                            }).ok();
+                        });
+                    }
+                })
+                .detach();
             }
         });
 
@@ -813,7 +820,8 @@ fn main() {
                     WindowBounds::Windowed(final_bounds)
                 };
 
-                let _ = cx.open_window(
+                // Must detach the Task (gpui 0.3): dropping it cancels opening the window.
+                cx.open_window(
                     build_window_options(window_bounds),
                     move |window, cx| {
                         // CRITICAL: Use the SAME window_id from session, not a new one.
@@ -889,7 +897,8 @@ fn main() {
                         });
                         entity
                     },
-                );
+                )
+                .detach_and_log_err(cx);
             }
         } else if !cli_files.is_empty() {
             // Open file(s) from CLI with smart window placement.
@@ -943,7 +952,7 @@ fn main() {
                         entity
                     },
                 )
-                .ok();
+                .detach_and_log_err(cx);
             }
         } else {
             // Fresh start - large near-maximized window with margin
@@ -986,7 +995,7 @@ fn main() {
                     entity
                 },
             )
-            .unwrap();
+            .detach_and_log_err(cx);
         }
 
         // Process any file URLs that arrived during startup

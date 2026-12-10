@@ -195,26 +195,31 @@ fn toggle(cx: &mut App) {
         app_id: Some("visigrid-scratch-spike".into()),
         ..Default::default()
     };
-    match cx.open_window(options, |window, cx| {
+    // gpui 0.3 open_window is async and returns a Task; await it on the foreground executor.
+    let open_task = cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| Scratch { focus_handle: cx.focus_handle(), painted: false });
         let fh = view.read(cx).focus_handle.clone();
         window.focus(&fh, cx);
         view
-    }) {
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| match open_task.await {
         Ok(handle) => {
-            cx.global_mut::<ScratchState>().window = Some(handle);
-            // Bring the app forward even if another app was frontmost (macOS).
-            cx.activate(true);
-            let _ = handle.update(cx, |view, window, cx| {
-                window.activate_window();
-                let fh = view.focus_handle.clone();
-                window.focus(&fh, cx);
-                cx.notify();
+            cx.update(|cx| {
+                cx.global_mut::<ScratchState>().window = Some(handle);
+                // Bring the app forward even if another app was frontmost (macOS).
+                cx.activate(true);
+                let _ = handle.update(cx, |view, window, cx| {
+                    window.activate_window();
+                    let fh = view.focus_handle.clone();
+                    window.focus(&fh, cx);
+                    cx.notify();
+                });
+                log(format!("toggle: open_window returned in {}ms", started.elapsed().as_millis()));
             });
-            log(format!("toggle: open_window returned in {}ms", started.elapsed().as_millis()));
         }
         Err(e) => log(format!("toggle: open_window FAILED: {e:?}")),
-    }
+    })
+    .detach();
 }
 
 #[cfg(unix)]

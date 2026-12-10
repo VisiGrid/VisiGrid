@@ -407,5 +407,5 @@ pub fn open_switcher(cx: &mut App, current_window: AnyWindowHandle) {
         },
         move |window, cx| cx.new(|cx| WindowSwitcher::new(window, cx, current_window)),
     )
-    .ok();
+    .detach_and_log_err(cx);
 }
