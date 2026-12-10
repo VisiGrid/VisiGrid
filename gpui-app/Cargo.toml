@@ -39,14 +39,13 @@ visigrid-license = { workspace = true }
 visigrid-print = { path = "../crates/print", features = ["preview", "native-print"] }
 image = { version = "0.25", default-features = false }
 
-# gpui — upstream Zed, pinned to a stable release tag. Bumping is a tag
-# change here plus the matching channel in rust-toolchain.toml (Zed's own).
+# gpui — standalone crate from https://github.com/zed-industries/gpui (crates.io).
 # We used to carry a fork (VisiGrid/zed) for one commit removing the private
 # CGS blur APIs that Mac App Store review rejects; upstream removed the same
-# code in zed#56315 (July 2026) and v1.22.0 has no CGS calls. Before a bump,
-# check `grep -rn CGS crates/gpui_macos` in the new tag stays empty.
-gpui = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0", version = "0.2" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0", features = ["wayland", "x11", "font-kit"] }
+# code in zed#56315 (July 2026). Before a bump, check
+# `grep -rn CGS crates/gpui_platform_macos` in the new tag stays empty.
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["wayland", "x11", "font-kit"] }
 
 # External deps
 serde = { workspace = true }
@@ -110,7 +109,7 @@ commercial = ["visigrid-license/commercial"]
 core-text = "21"
 
 [dev-dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0", version = "0.2", features = ["test-support"] }
+gpui = { version = "0.3", features = ["test-support"] }
 tempfile = "3"
 
 [build-dependencies]
