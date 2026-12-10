@@ -1,11 +1,11 @@
-# Minimum toolchain for the gpui dependency (Zed v1.27.0), which needs
-# Rust 1.98.1. Keep this equal to the channel in Zed's own
-# rust-toolchain.toml at the tag gpui-app/Cargo.toml pins. rustup-managed
+# Minimum toolchain for the gpui dependency (zed-industries/gpui v0.3.0),
+# which needs Rust 1.100.0. Keep this equal to the channel in that repo's
+# rust-toolchain.toml at the version gpui-app/Cargo.toml uses. rustup-managed
 # machines pick this up automatically; distro-packaged toolchains (no
-# rustup) need rustc >= 1.98.1 on their own.
+# rustup) need rustc >= 1.100.0 on their own.
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.0"
 # CI runs clippy against this pinned toolchain, not the `stable` the
 # workflow installs, so the component has to be declared here or the
-# Clippy step fails with "'cargo-clippy' is not installed for 1.98.1".
+# Clippy step fails with "'cargo-clippy' is not installed for 1.100.0".
 components = ["clippy"]

@@ -959,7 +959,9 @@ fn main() {
             let bounds = compute_window_bounds(None, work_area);
             let session_server_started = session_server_started.clone();
 
-            cx.open_window(
+            // This is the only window, so failing to open it must not leave a
+            // windowless process running (it used to unwrap and panic).
+            let open_task = cx.open_window(
                 build_window_options(WindowBounds::Windowed(bounds)),
                 move |window, cx| {
                     let window_id = cx.update_global::<SessionManager, _>(|mgr, _| mgr.next_window_id());
@@ -994,8 +996,14 @@ fn main() {
                     });
                     entity
                 },
-            )
-            .detach_and_log_err(cx);
+            );
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                if let Err(err) = open_task.await {
+                    eprintln!("VisiGrid could not open its window: {err:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         }
 
         // Process any file URLs that arrived during startup
