@@ -11,4 +11,4 @@ pub use context::{
     find_current_region, find_used_range,
     looks_like_header_row,
 };
-pub use client::{ask_ai, analyze, AskError, AnalyzeResponse, ANALYZE_CONTRACT, INSERT_FORMULA_CONTRACT, DIFF_EXPLAIN_CONTRACT};
+pub use client::{ask_ai, analyze, plain_chat_request, AskError, AnalyzeResponse, ANALYZE_CONTRACT, INSERT_FORMULA_CONTRACT, DIFF_EXPLAIN_CONTRACT};
