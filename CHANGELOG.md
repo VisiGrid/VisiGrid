@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.59.0
+
+### Printing and PDF
+
+- **PDF from the command line.** `vgrid convert report.xlsx -t pdf -o report.pdf` writes the same pages as **File > Export PDF**, without opening the app. Every visible sheet goes into one document; sheets the file marks hidden and empty sheets are left out, and `--sheet NAME` prints one sheet, hidden or not. `--paper a4|letter|legal`, `--landscape` and `--scale fit-columns|actual|fit-sheet` override the page setup. A sheet with no saved setup gets page numbers and the first layout that keeps text at 8pt or larger. Notes name cells whose text is cut off; `-q` silences them. [#222](https://github.com/VisiGrid/VisiGrid/pull/222)
+- **Excel page setup is read and written.** Opening an `.xlsx` brings in each sheet's print area, repeated header rows, paper size (Letter, Legal, A4), orientation, fit-to-page scaling and printed gridlines, so Export PDF and `vgrid convert -t pdf` start from what the author chose. Exporting to Excel writes them back. Settings with no equivalent (other paper sizes, custom percentages, repeated columns, several print areas) are reported as import warnings, never silently dropped. Headers and footers are not read yet. [#225](https://github.com/VisiGrid/VisiGrid/pull/225)
+- **A column wider than the page wraps instead of shrinking the sheet.** At actual size, a column too wide for the page is printed as wide as the page with its text wrapped and its rows grown to fit; the other columns keep their widths. Before, the only way to print such a sheet was to shrink all of it. Sheets that already printed are unchanged. [#226](https://github.com/VisiGrid/VisiGrid/pull/226)
+
+### Formulas
+
+- **Criteria functions match Excel.** SUMIF, COUNTIF, AVERAGEIF, their -S forms, MINIFS and MAXIFS now tell the number 23 from the text "23" and a blank from zero. They skip numbers stored as text in a sum range, and return an error when a matched cell holds one. [#160](https://github.com/VisiGrid/VisiGrid/pull/160)
+- **COUNTUNIQUEIFS.** Counts the distinct values in a range whose rows meet every criterion, with the same criteria rules as COUNTIFS. [#161](https://github.com/VisiGrid/VisiGrid/pull/161)
+
+### Under the hood
+
+- **GPUI 0.3.** VisiGrid now uses the standalone GPUI 0.3 from crates.io instead of a pinned Zed release. If the only window fails to open, VisiGrid logs the error and quits instead of crashing. [#227](https://github.com/VisiGrid/VisiGrid/pull/227)
+
 ## 0.58.0
 
 - **Excel export.** Set a password when exporting a workbook to Excel, or change the password when re-exporting a protected workbook. [#207](https://github.com/VisiGrid/VisiGrid/pull/207)
