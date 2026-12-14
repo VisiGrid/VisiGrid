@@ -116,3 +116,104 @@ fn misuse_is_refused_before_anything_is_written() {
     }
     assert!(!pdf.exists());
 }
+
+// fixtures/page_setup.xlsx (written by crates/io/tests/fixtures/page_setup.py)
+// carries Excel page setup: "Report" is landscape Letter with print area
+// A1:D60 of 200 rows x 8 columns and row 1 repeated; "Asked To Fit" is A4
+// portrait, one page wide, 30 columns; "Hidden Title" repeats a hidden row.
+fn page_setup_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/page_setup.xlsx")
+}
+
+/// Every page's size in points, from the uncompressed `/MediaBox` entries.
+fn page_sizes(pdf: &Path) -> Vec<(u32, u32)> {
+    let bytes = std::fs::read(pdf).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    text.split("/MediaBox").skip(1).map(|rest| {
+        let inside = rest.split('[').nth(1).unwrap().split(']').next().unwrap();
+        let n: Vec<f64> = inside.split_whitespace().map(|v| v.parse().unwrap()).collect();
+        ((n[2] - n[0]).round() as u32, (n[3] - n[1]).round() as u32)
+    }).collect()
+}
+
+#[test]
+fn an_excel_sheet_prints_with_its_own_page_setup_without_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = page_setup_fixture();
+    let run = |name: &str, extra: &[&str]| {
+        let pdf = dir.path().join(name);
+        let mut args = vec!["convert", path.to_str().unwrap(), "-t", "pdf", "-o", pdf.to_str().unwrap(), "--sheet", "Report"];
+        args.extend(extra);
+        let out = vgrid(&args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        (pdf, out)
+    };
+
+    // No flags: landscape Letter, and only the 60 rows of the print area.
+    let (pdf, out) = run("report.pdf", &[]);
+    let sizes = page_sizes(&pdf);
+    let (_, pages) = counts(&out);
+    assert_eq!(sizes.len(), pages);
+    assert!(sizes.iter().all(|&s| s == (792, 612)), "landscape Letter is 792 x 612pt: {sizes:?}");
+    assert!(!stderr(&out).contains("note:"), "nothing the file asked for was refused: {}", stderr(&out));
+
+    // The same sheet set up by flags alone lays out the same pages, so the
+    // file's setup is what the flags would have said.
+    let (flagged, _) = run("flagged.pdf", &["--paper", "letter", "--landscape", "--scale", "actual"]);
+    assert_eq!(page_sizes(&flagged), sizes);
+
+    // Flags still override the file: A4 landscape is 842 x 595pt.
+    let (a4, _) = run("a4.pdf", &["--paper", "a4"]);
+    assert!(page_sizes(&a4).iter().all(|&s| s == (842, 595)), "{:?}", page_sizes(&a4));
+}
+
+#[test]
+fn a_print_area_and_repeated_row_from_excel_decide_what_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = page_setup_fixture();
+    let pdf = dir.path().join("area.pdf");
+    let out = vgrid(&["convert", path.to_str().unwrap(), "-t", "pdf", "-o", pdf.to_str().unwrap(), "--sheet", "Report"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (_, with_area) = counts(&out);
+
+    // The same cells as json-full, with the page setup removed: all 200 rows
+    // print, on more pages than the 60 of the area.
+    let json = dir.path().join("report.json");
+    let out = vgrid(&["convert", path.to_str().unwrap(), "-t", "json-full", "-o", json.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+    let setup = doc["sheets"][0]["print_setup"].clone();
+    assert_eq!(setup["paper"], "letter", "json-full carries the imported setup: {setup}");
+    assert_eq!(setup["landscape"], true);
+    assert_eq!(setup["area"]["end_row"], 59);
+    assert_eq!(setup["repeat_rows"]["end"], 0);
+    doc["sheets"][0]["print_setup"]["area"] = serde_json::Value::Null;
+    std::fs::write(&json, doc.to_string()).unwrap();
+    let whole = dir.path().join("whole.pdf");
+    let out = vgrid(&["convert", json.to_str().unwrap(), "-f", "json-full", "-t", "pdf", "-o", whole.to_str().unwrap(), "--sheet", "Report"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(counts(&out).1 > with_area, "200 rows take more pages than 60: {} vs {with_area}", counts(&out).1);
+}
+
+#[test]
+fn a_file_that_asks_for_the_default_setup_is_not_rescaled_and_bad_titles_do_not_stop_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = page_setup_fixture();
+    let pdf = dir.path().join("fit.pdf");
+
+    // A4 portrait, one page wide, is also what an untouched sheet has. An
+    // untouched sheet this wide would switch to full size over several pages
+    // (see a_wide_sheet_stays_readable_unless_told_to_fit); this one was
+    // asked to fit, so it does, and the note says the text is small.
+    let out = vgrid(&["convert", path.to_str().unwrap(), "-t", "pdf", "-o", pdf.to_str().unwrap(), "--sheet", "Asked To Fit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(counts(&out), (1, 1), "{}", stderr(&out));
+    assert_eq!(page_sizes(&pdf), [(595, 842)]);
+    assert!(stderr(&out).contains("print smaller than"), "{}", stderr(&out));
+
+    // Excel may repeat a hidden row. Here that is not printable as asked, so
+    // the sheet prints without it and the command says so.
+    let out = vgrid(&["convert", path.to_str().unwrap(), "-t", "pdf", "-o", pdf.to_str().unwrap(), "--sheet", "Hidden Title"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("repeated header rows are not the top rows"), "{}", stderr(&out));
+}

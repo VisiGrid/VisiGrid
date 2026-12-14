@@ -69,6 +69,12 @@ pub struct ImportResult {
     /// imported; a caller that shows the workbook to someone else (PDF
     /// export) leaves them out.
     pub hidden_sheets: Vec<usize>,
+    /// Indexes of sheets whose print setup came from the file's own page
+    /// setup. Such a setup is the author's even when it equals the default.
+    pub page_setup_sheets: Vec<usize>,
+    /// Page setup the file asks for that has no equivalent here, one line
+    /// each. Also in `warnings`; kept apart for callers that print unattended.
+    pub page_setup_warnings: Vec<String>,
     /// Total cells imported
     pub cells_imported: usize,
     /// Total formulas imported
@@ -1111,6 +1117,9 @@ pub fn import_bytes_with_options_typed(
 
     let mut workbook = Workbook::from_sheets(sheets, 0);
     crate::xlsx_names::import(bytes, &mut workbook, &mut result.warnings);
+    let page_setup = crate::xlsx_page_setup::import(bytes, &mut workbook, &mut result.warnings);
+    result.page_setup_sheets = page_setup.sheets;
+    result.page_setup_warnings = page_setup.warnings;
 
     // Import formatting from styles.xml and per-cell style IDs
     import_formatting(bytes, &sheet_names, &mut workbook, &mut result);
@@ -2067,6 +2076,7 @@ fn build_export(
             }
         }
         crate::xlsx_table_filters::write_hidden_rows(sheet, worksheet, &mut result)?;
+        crate::xlsx_page_setup::write(sheet, worksheet, &mut result.warnings)?;
         result.sheets_exported += 1;
     }
 

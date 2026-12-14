@@ -36,6 +36,8 @@ mod xlsx_cond_formats;
 #[cfg(feature = "native")]
 mod xlsx_names;
 #[cfg(feature = "native")]
+mod xlsx_page_setup;
+#[cfg(feature = "native")]
 mod xlsx_formula_cache;
 #[cfg(feature = "native")]
 mod xlsx_arrays;
