@@ -26,7 +26,7 @@ pub const MAX_PAGES: usize = 1_000;
 pub const MAX_CELL_POSITIONS: usize = 1_000_000;
 pub const READABILITY_THRESHOLD_PT: f64 = 8.0;
 // Physical tolerance for floating point sums, not a fraction of the page size.
-const EPSILON_PT: f64 = 1e-7;
+pub(crate) const EPSILON_PT: f64 = 1e-7;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Paper {
@@ -334,17 +334,8 @@ pub fn paginate(input: &LayoutInput, settings: &PageSettings) -> Result<PagePlan
     }
     let row_offsets = offsets(&input.rows, Axis::Row)?;
     let column_offsets = offsets(&input.columns, Axis::Column)?;
-    let (mut w, mut h) = settings.paper.size();
-    if settings.landscape {
-        std::mem::swap(&mut w, &mut h);
-    }
+    let ((w, h), body) = page_body(settings);
     let m = settings.margins;
-    let body = Rect {
-        x: m.left,
-        y: m.top,
-        width: w - m.left - m.right,
-        height: h - m.top - m.bottom - if settings.footer { 18.0 } else { 0.0 },
-    };
     if [m.top, m.right, m.bottom, m.left]
         .iter()
         .any(|v| !v.is_finite() || *v < 0.0)
@@ -479,6 +470,23 @@ pub fn paginate(input: &LayoutInput, settings: &PageSettings) -> Result<PagePlan
         constraint,
         readability,
     })
+}
+
+/// Oriented page size and the body inside the margins and footer. Not
+/// validated: `paginate` rejects margins that leave no body.
+pub(crate) fn page_body(settings: &PageSettings) -> ((f64, f64), Rect) {
+    let (mut w, mut h) = settings.paper.size();
+    if settings.landscape {
+        std::mem::swap(&mut w, &mut h);
+    }
+    let m = settings.margins;
+    let body = Rect {
+        x: m.left,
+        y: m.top,
+        width: w - m.left - m.right,
+        height: h - m.top - m.bottom - if settings.footer { 18.0 } else { 0.0 },
+    };
+    ((w, h), body)
 }
 
 fn valid_range(range: &Range<usize>, len: usize) -> bool {
