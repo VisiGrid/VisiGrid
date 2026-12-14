@@ -22,6 +22,8 @@ mod fonts;
 pub use fonts::*;
 mod cell_sizes;
 pub use cell_sizes::*;
+mod number_locale;
+pub use number_locale::*;
 
 pub use types::*;
 pub use document::*;

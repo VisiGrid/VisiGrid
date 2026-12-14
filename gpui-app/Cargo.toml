@@ -58,6 +58,7 @@ rand = "0.8"
 smol = "2"
 log = "0.4"
 resvg = "0.46"
+sys-locale = "0.3"  # OS decimal separator for the number-locale setting
 
 # Session server
 uuid = { version = "1", features = ["v4", "serde"] }

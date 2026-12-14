@@ -21,15 +21,17 @@ pub fn render_formula_bar(app: &Spreadsheet, window: &Window, cx: &mut Context<S
     let (view_row, view_col) = app.view_state.active_cell();
     let data_row = app.view_to_data(view_row, cx);
 
-    // Get the raw value (without cursor)
+    // Get the raw value (without cursor). A number is shown as it would be
+    // edited, with the user's decimal separator.
+    let locale = crate::settings::number_locale(cx);
     let raw_value = if editing {
         app.edit_value.clone()
     } else if let Some((sheet, endpoint_row)) =
         app.review_endpoint_sheet_row(app.sheet(cx).id, data_row)
     {
-        sheet.get_raw(endpoint_row, view_col)
+        sheet.get_edit_text(endpoint_row, view_col, locale)
     } else {
-        app.sheet(cx).get_raw(data_row, view_col)
+        app.sheet(cx).get_edit_text(data_row, view_col, locale)
     };
 
     // Theme colors

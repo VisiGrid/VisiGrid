@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::types::{AltAccelerators, DismissedTips, EnterBehavior, ModifierStyle, PreferredAiCli, Setting};
+use super::types::{AltAccelerators, DismissedTips, EnterBehavior, ModifierStyle, NumberLocaleSetting, PreferredAiCli, Setting};
 
 /// User-level settings (global, persistent)
 ///
@@ -121,6 +121,11 @@ pub struct EditingSettings {
     /// Full paste stays available via Paste Special > All.
     #[serde(default = "default_paste_values_by_default", skip_serializing_if = "Setting::is_inherit")]
     pub paste_values_by_default: Setting<bool>,
+
+    /// Decimal separator for cell display and typed numbers. Inherit means
+    /// System: follow the operating system's locale.
+    #[serde(default, skip_serializing_if = "Setting::is_inherit")]
+    pub number_locale: Setting<NumberLocaleSetting>,
 }
 
 fn default_enter_behavior() -> Setting<EnterBehavior> {
@@ -141,6 +146,7 @@ impl Default for EditingSettings {
             enter_behavior: Setting::Value(EnterBehavior::MoveDown),
             allow_direct_edit: Setting::Value(true),
             paste_values_by_default: Setting::Value(false),
+            number_locale: Setting::Inherit,
         }
     }
 }
