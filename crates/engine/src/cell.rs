@@ -2,6 +2,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::formula::parser::{self, ParsedExpr};
+use crate::number_locale::NumberLocale;
 
 /// Horizontal text alignment
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Hash)]
@@ -259,7 +260,7 @@ impl NumberFormat {
     /// True when value < 0 and the negative style includes red coloring
     /// (not for a value that displays as zero, which has no minus sign)
     pub fn should_render_red(&self, value: f64) -> bool {
-        if value >= 0.0 || shows_zero(&CellValue::format_signed(-value, self)) {
+        if value >= 0.0 || shows_zero(&CellValue::format_signed(-value, self, NumberLocale::Point)) {
             return false;
         }
         match self {
@@ -917,6 +918,32 @@ pub fn format_with_custom_code(n: f64, code: &str) -> String {
     }
 }
 
+/// A custom format code rendered with `locale`'s separators. Date and time
+/// codes render as with the invariant separators, so `dd.mm.yyyy` and
+/// `mmm d, yyyy` are untouched. Numeric codes go through ssfmt with the
+/// separators swapped, which leaves quoted literals alone; codes with a
+/// General section (which ssfmt renders with a fixed point) and codes ssfmt
+/// cannot read swap separators that precede a digit instead.
+fn format_custom_localized(n: f64, code: &str, locale: NumberLocale) -> String {
+    let invariant = || match ssfmt::format_default(n, code) {
+        Ok(s) => s,
+        Err(_) => format_with_custom_code(n, code),
+    };
+    if matches!(crate::sheet::custom_code_temporal_format(code), Ok(Some(_))) {
+        return invariant();
+    }
+    if code.to_ascii_lowercase().contains("general") {
+        return locale.localize_digits(&invariant());
+    }
+    let mut opts = ssfmt::FormatOptions::default();
+    opts.locale.decimal_separator = locale.decimal_separator();
+    opts.locale.thousands_separator = locale.thousands_separator();
+    match ssfmt::format(n, code, &opts) {
+        Ok(s) => s,
+        Err(_) => locale.localize_digits(&format_with_custom_code(n, code)),
+    }
+}
+
 /// Strip double-quoted literal text and backslash-escaped characters from a format code.
 /// Replaces "text" with the literal text (no quotes) and \c with c.
 fn strip_format_quotes(code: &str) -> String {
@@ -1110,12 +1137,11 @@ pub fn parse_date(input: &str) -> Option<f64> {
     None
 }
 
-/// Parse a string that looks like a formatted number with commas, optional currency
-/// symbol, optional negative sign or parenthesized negative.
-///
-/// Accepts: `1,234` · `5,369.89` · `$1,234.56` · `-17,616.16` · `(500)` · `($1,234.56)`
-/// Rejects: `ACME, Inc.` · `1,23` (bad grouping) · letters · European format
-pub fn try_parse_number(s: &str) -> Option<f64> {
+/// Split a typed number into its sign and its digits: strips surrounding
+/// whitespace, a parenthesized negative `(...)`, a leading `$` and a leading
+/// `-` (in the orders `-$1`, `$-1`, `($1)`). None when nothing is left or when
+/// both parentheses and a minus are present. The digits are not validated.
+pub(crate) fn split_number_affixes(s: &str) -> Option<(bool, &str)> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -1162,8 +1188,18 @@ pub fn try_parse_number(s: &str) -> Option<f64> {
         }
     }
 
+    Some((negative, std::str::from_utf8(chars).ok()?))
+}
+
+/// Parse a string that looks like a formatted number with commas, optional currency
+/// symbol, optional negative sign or parenthesized negative.
+///
+/// Accepts: `1,234` · `5,369.89` · `$1,234.56` · `-17,616.16` · `(500)` · `($1,234.56)`
+/// Rejects: `ACME, Inc.` · `1,23` (bad grouping) · letters · European format
+pub fn try_parse_number(s: &str) -> Option<f64> {
+    let (negative, s) = split_number_affixes(s)?;
+
     // Split on '.' — 0 or 1 dots allowed
-    let s = std::str::from_utf8(chars).ok()?;
     let mut dot_parts = s.splitn(3, '.');
     let int_part = dot_parts.next()?;
     let frac_part = dot_parts.next(); // None or Some
@@ -1257,6 +1293,13 @@ pub fn interchange_number(n: f64) -> String {
 
 impl CellValue {
     pub fn from_input(input: &str) -> Self {
+        Self::from_input_locale(input, NumberLocale::Point)
+    }
+
+    /// [`from_input`](Self::from_input) for what a person typed under
+    /// `locale`. With [`NumberLocale::Comma`], `1,5` is 1.5, `1.234,56` is
+    /// 1234.56 and `1.5` stays text; formulas are read the same either way.
+    pub fn from_input_locale(input: &str, locale: NumberLocale) -> Self {
         let trimmed = input.trim();
 
         if trimmed.is_empty() {
@@ -1273,20 +1316,33 @@ impl CellValue {
 
         // Percent suffix: "1%" → 0.01, " -1,000 % " → -10.0
         if let Some(pct) = trimmed.strip_suffix('%') {
-            let pct_clean: String = pct.chars()
-                .filter(|c| !c.is_whitespace() && *c != ',')
-                .collect();
-            if let Some(n) = parse_finite(&pct_clean) {
+            let pct = match locale {
+                NumberLocale::Point => {
+                    let pct_clean: String = pct.chars()
+                        .filter(|c| !c.is_whitespace() && *c != ',')
+                        .collect();
+                    parse_finite(&pct_clean)
+                }
+                NumberLocale::Comma => {
+                    let pct_clean: String = pct.chars().filter(|c| !c.is_whitespace()).collect();
+                    crate::number_locale::parse_comma_plain(&pct_clean)
+                }
+            };
+            if let Some(n) = pct {
                 return CellValue::Number(n / 100.0);
             }
         }
 
         // Formatted numbers with commas/currency: "5,369.89", "$1,234.56", "(500)"
-        if let Some(n) = try_parse_number(trimmed) {
+        if let Some(n) = crate::number_locale::try_parse_number_locale(trimmed, locale) {
             return CellValue::Number(n);
         }
 
-        if let Some(num) = parse_finite(trimmed) {
+        let plain = match locale {
+            NumberLocale::Point => parse_finite(trimmed),
+            NumberLocale::Comma => crate::number_locale::parse_comma_plain(trimmed),
+        };
+        if let Some(num) = plain {
             return CellValue::Number(num);
         }
 
@@ -1317,31 +1373,38 @@ impl CellValue {
     /// minus sign or parentheses: a balanced total that is -2.8e-17 in
     /// floating point, or -0.004 at two decimals, shows 0.00.
     pub fn format_number(n: f64, format: &NumberFormat) -> String {
+        Self::format_number_locale(n, format, NumberLocale::Point)
+    }
+
+    /// [`format_number`](Self::format_number) with the separators of
+    /// `locale` in number, currency, percent and numeric custom formats.
+    /// Dates and times are not affected.
+    pub fn format_number_locale(n: f64, format: &NumberFormat, locale: NumberLocale) -> String {
         if n.is_sign_negative() && !matches!(format, NumberFormat::Date { .. } | NumberFormat::Time | NumberFormat::DateTime) {
-            let unsigned = Self::format_signed(-n, format);
+            let unsigned = Self::format_signed(-n, format, locale);
             if shows_zero(&unsigned) {
                 // A custom code renders it as 0, so a zero section applies:
                 // #,##0.00;(#,##0.00);"-" shows "-", as a true 0 does
                 return match format {
-                    NumberFormat::Custom(_) => Self::format_signed(0.0, format),
+                    NumberFormat::Custom(_) => Self::format_signed(0.0, format, locale),
                     _ => unsigned,
                 };
             }
         }
-        Self::format_signed(n, format)
+        Self::format_signed(n, format, locale)
     }
 
-    fn format_signed(n: f64, format: &NumberFormat) -> String {
+    fn format_signed(n: f64, format: &NumberFormat, locale: NumberLocale) -> String {
         match format {
             NumberFormat::General => {
                 if n.fract() == 0.0 && n.abs() < 1e15 {
                     format!("{}", n as i64)
                 } else {
-                    format!("{:.2}", n)
+                    locale.localize(&format!("{:.2}", n))
                 }
             }
             NumberFormat::Number { decimals, thousands, negative } => {
-                let formatted = format_grouped(n.abs(), *decimals, *thousands);
+                let formatted = locale.localize(&format_grouped(n.abs(), *decimals, *thousands));
                 if n < 0.0 {
                     if negative.uses_parens() {
                         format!("({})", formatted)
@@ -1354,7 +1417,7 @@ impl CellValue {
             }
             NumberFormat::Currency { decimals, thousands, negative, symbol } => {
                 let sym = symbol.as_deref().unwrap_or("$");
-                let formatted = format_grouped(n.abs(), *decimals, *thousands);
+                let formatted = locale.localize(&format_grouped(n.abs(), *decimals, *thousands));
                 let prefixed = format!("{}{}", sym, formatted);
                 if n < 0.0 {
                     if negative.uses_parens() {
@@ -1367,7 +1430,7 @@ impl CellValue {
                 }
             }
             NumberFormat::Percent { decimals } => {
-                format!("{:.*}%", *decimals as usize, n * 100.0)
+                locale.localize(&format!("{:.*}%", *decimals as usize, n * 100.0))
             }
             NumberFormat::Date { style } => {
                 format_date(n, *style)
@@ -1385,6 +1448,9 @@ impl CellValue {
                 // ssfmt currently treats this valid code as General instead.
                 if code.trim() == ";;;" {
                     return String::new();
+                }
+                if locale != NumberLocale::Point {
+                    return format_custom_localized(n, code, locale);
                 }
                 // Use ssfmt for full ECMA-376 format code rendering (accounting,
                 // multi-section, date/time tokens, etc.). Falls back to our
