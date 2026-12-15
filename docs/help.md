@@ -1118,6 +1118,33 @@ it to see the fallback. The requested font name stays in the workbook, so openin
 it on a machine with that font restores the intended appearance. Install fonts
 and restart VisiGrid to refresh the font list.
 
+### Decimal separator
+
+**Preferences → Editing & keyboard → Decimal separator** chooses how numbers
+look and how typed numbers are read. The default, **System**, follows your
+operating system's locale: the comma for German, French, Spanish, Italian,
+Portuguese, Dutch, Russian, Polish, Scandinavian and similar locales, and the
+point otherwise.
+
+| Choice | Shows | Typing `1,5` gives | Typing `1.5` gives |
+|--------|-------|--------------------|--------------------|
+| 1,234.56 | `1,234.56` | the text `1,5` | the number 1.5 |
+| 1.234,56 | `1.234,56` | the number 1.5 | the text `1.5` |
+
+With the comma, `1.234,56` is 1234.56, and percent (`12,5%`), currency
+(`$1.234,56`) and negative (`(1.234,56)`) entries work the same way. Number,
+currency, percent and accounting formats show `,` for decimals and `.` for
+thousands, as do the status-bar sum and average and the value you edit in a
+cell or the formula bar. Dates and times are not affected.
+
+The setting changes display and typing only. Numbers are stored unchanged,
+and files are not affected: `.xlsx`, `.vgrid`, CSV and every other export are
+written exactly as before, so a workbook opens the same for someone using the
+other separator. Formulas still use the decimal point and `,` between
+arguments (`=ROUND(A1, 2)`), and the `vgrid` command line and agent tools
+always use the decimal point. In `settings.json` the value is
+`"editing": { "number_locale": "system" | "point" | "comma" }`.
+
 ### keybindings.json
 
 Custom keyboard shortcuts:

@@ -469,37 +469,8 @@ pub(crate) fn keep_as_text(field: &str, evaluate_formulas: bool) -> Option<KeepT
 }
 
 /// A number read with a decimal comma: 1.234,56 → 1234.56, 1,5 → 1.5,
-/// -1.234 → -1234. None if the text is not shaped like one.
-pub(crate) fn parse_decimal_comma(s: &str) -> Option<f64> {
-    let t = s.trim();
-    let (neg, body) = match t.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, t.strip_prefix('+').unwrap_or(t)),
-    };
-    let (int_part, frac) = match body.split_once(',') {
-        Some((i, f)) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => (i, Some(f)),
-        Some(_) => return None,
-        None => (body, None),
-    };
-    if int_part.is_empty() {
-        return None;
-    }
-    // Thousands separators are dots in groups of three after the first group.
-    let groups: Vec<&str> = int_part.split('.').collect();
-    if groups.len() > 1 {
-        if groups[0].is_empty() || groups[0].len() > 3 || groups[1..].iter().any(|g| g.len() != 3) {
-            return None;
-        }
-    }
-    if !groups.iter().all(|g| g.bytes().all(|b| b.is_ascii_digit())) {
-        return None;
-    }
-    let mut n: f64 = format!("{}.{}", groups.concat(), frac.unwrap_or("0")).parse().ok()?;
-    if neg {
-        n = -n;
-    }
-    Some(n)
-}
+/// -1.234 → -1234. The same reader the desktop app uses for typed input.
+pub(crate) use visigrid_engine::number_locale::parse_decimal_comma;
 
 /// A number a Number column accepts: plain, signed, decimal, E notation, with
 /// thousands separators; respecting the decimal mark. Leading zeros are fine

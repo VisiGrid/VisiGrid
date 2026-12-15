@@ -124,7 +124,7 @@ impl Spreadsheet {
 
         self.text_edit_caret_mode = true;
         self.edit_original = self.sheet(cx).get_raw(row, col);
-        self.edit_value = self.edit_original.clone();
+        self.edit_value = self.edit_text_at(row, col, cx);
         self.edit_cursor = self.edit_value.len();  // Cursor at end (byte offset)
         self.edit_scroll_x = 0.0;
         self.edit_scroll_dirty = true;  // Trigger scroll update to show caret
@@ -295,9 +295,17 @@ impl Spreadsheet {
             }
         }
 
-        match self.commit_calculated_value(row, col, &new_value, cx).or_else(|| self.commit_table_append_value(row, col, &new_value, cx)) {
+        let Some((new_value, literal)) = self.typed_edit_value(new_value, &old_value, cx) else {
+            self.cancel_edit(cx);
+            return;
+        };
+
+        match if literal { None } else { self.commit_calculated_value(row, col, &new_value, cx).or_else(|| self.commit_table_append_value(row, col, &new_value, cx)) } {
             Some(false) => { self.cancel_edit(cx); return; }
             Some(true) => {}
+            None if literal => {
+                if !self.commit_literal_text(&[(row, col)], &new_value, cx) { self.cancel_edit(cx); return; }
+            }
             None => {
                 self.record_change(cx, self.sheet_index(cx), row, col, old_value, new_value.clone());
                 self.set_cell_value(row, col, &new_value, cx);
@@ -967,6 +975,11 @@ impl Spreadsheet {
             }
         }
 
+        let (base_value, literal) = match visigrid_engine::number_locale::typed_input(&base_value, crate::settings::number_locale(cx)) {
+            visigrid_engine::number_locale::TypedInput::Raw(value) => (value, false),
+            visigrid_engine::number_locale::TypedInput::Text(text) => (text, true),
+        };
+
         let is_formula = base_value.starts_with('=');
         let primary_cell = self.view_state.active_cell();  // Base cell for formula reference shifting
 
@@ -996,6 +1009,17 @@ impl Spreadsheet {
                     }
                 }
             }
+        }
+
+        if literal {
+            // Text that would read back as a number: written as text, with
+            // its own cell-image history (see commit_literal_text).
+            let cells: Vec<_> = target_cells.iter().copied()
+                .filter(|&(r, c)| self.sheet(cx).get_spill_parent(r, c).is_none())
+                .collect();
+            self.commit_literal_text(&cells, &base_value, cx);
+            self.cancel_edit(cx);
+            return;
         }
 
         let mut changes = Vec::new();
@@ -1456,9 +1480,17 @@ impl Spreadsheet {
         // Capture raw edit value before clearing for percent auto-format check
         let raw_edit = self.edit_value.clone();
 
-        match self.commit_calculated_value(row, col, &new_value, cx).or_else(|| self.commit_table_append_value(row, col, &new_value, cx)) {
+        let Some((new_value, literal)) = self.typed_edit_value(new_value, &old_value, cx) else {
+            self.cancel_edit(cx);
+            return true;
+        };
+
+        match if literal { None } else { self.commit_calculated_value(row, col, &new_value, cx).or_else(|| self.commit_table_append_value(row, col, &new_value, cx)) } {
             Some(false) => { self.cancel_edit(cx); return false; }
             Some(true) => {}
+            None if literal => {
+                if !self.commit_literal_text(&[(row, col)], &new_value, cx) { self.cancel_edit(cx); return false; }
+            }
             None => {
                 self.record_change(cx, self.sheet_index(cx), row, col, old_value, new_value.clone());
                 self.set_cell_value(row, col, &new_value, cx);
@@ -1526,7 +1558,10 @@ impl Spreadsheet {
             let missing = value.matches('(').count().saturating_sub(value.matches(')').count());
             value.extend(std::iter::repeat_n(')', missing));
         }
+        let original = self.edit_original.clone();
+        let Some((value, literal)) = self.typed_edit_value(value, &original, cx) else { self.cancel_edit(cx); return true; };
         let mut write = crate::table_edit::TableCellWrite::value(row, col, value);
+        write.literal_text = literal;
         if self.edit_value.trim().ends_with('%') && matches!(self.sheet(cx).get_format(row,col).number_format, visigrid_engine::cell::NumberFormat::General) {
             let mut format = self.sheet(cx).get_format(row,col).clone();
             format.number_format = visigrid_engine::cell::NumberFormat::Percent { decimals: 0 };
@@ -1786,5 +1821,48 @@ impl Spreadsheet {
         self.is_modified = true;
         self.status_message = Some("Copied value from above".to_string());
         cx.notify();
+    }
+}
+
+impl Spreadsheet {
+    /// The text the editor starts with for a cell: the stored input, with a
+    /// number written in the user's decimal separator.
+    pub(crate) fn edit_text_at(&self, row: usize, col: usize, cx: &App) -> String {
+        self.sheet(cx).get_edit_text(row, col, crate::settings::number_locale(cx))
+    }
+
+    /// The editor's value as invariant cell input, and whether it must be
+    /// stored as literal text. With a decimal comma, `1,5` becomes `1.5` and
+    /// `1.5` stays text. None when the edit means what the cell already holds,
+    /// so committing a number unchanged is a no-op.
+    pub(crate) fn typed_edit_value(&self, value: String, original: &str, cx: &App) -> Option<(String, bool)> {
+        use visigrid_engine::number_locale::{typed_input, TypedInput};
+        match typed_input(&value, crate::settings::number_locale(cx)) {
+            TypedInput::Raw(raw) if raw != value && raw == original => None,
+            TypedInput::Raw(raw) => Some((raw, false)),
+            TypedInput::Text(text) => Some((text, true)),
+        }
+    }
+
+    /// Store `text` as text in each cell. Ordinary edits replay their input
+    /// string on undo/redo, which would read `1.5` back as a number, so this
+    /// goes through the cell-image history instead.
+    pub(crate) fn commit_literal_text(&mut self, cells: &[(usize, usize)], text: &str, cx: &mut Context<Self>) -> bool {
+        if self.cloud_live_enabled() {
+            self.status_message = Some(format!(
+                "\"{text}\" is not a number with the decimal comma. Type it with a comma, or set Preferences > Decimal separator to Point."
+            ));
+            cx.notify();
+            return false;
+        }
+        let writes = cells
+            .iter()
+            .map(|&(row, col)| {
+                let mut write = crate::table_edit::TableCellWrite::value(row, col, text.to_string());
+                write.literal_text = true;
+                write
+            })
+            .collect();
+        self.apply_table_cell_writes(writes, "Edit cell", cx)
     }
 }
