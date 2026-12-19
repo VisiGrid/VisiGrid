@@ -37,7 +37,7 @@ impl AIProvider {
         match self {
             AIProvider::None => "",
             AIProvider::Local => "llama3:8b",
-            AIProvider::OpenAI => "gpt-4o-mini",
+            AIProvider::OpenAI => "gpt-6-luna",
             AIProvider::Anthropic => "claude-sonnet-4-20250514",
             AIProvider::Gemini => "gemini-2.0-flash",
             AIProvider::Grok => "grok-3-mini-fast-beta",
