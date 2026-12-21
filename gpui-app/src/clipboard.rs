@@ -1094,11 +1094,22 @@ impl Spreadsheet {
                         let old_value = self.sheet(cx).get_raw(target_data_row, col);
 
                         // Adjust formula references using constant delta from source to destination
-                        let new_value = if value.starts_with('=') && is_internal {
+                        let mut new_value = if value.starts_with('=') && is_internal {
                             self.adjust_copied_formula(value, row_offset, col_offset, target_data_row, col)
                         } else {
                             value.to_string()
                         };
+                        // Text from another app that reads as a date is a
+                        // date, as when typed. Our own cells paste as they were.
+                        if !is_internal {
+                            if let Some((stored, patch)) = self.typed_date_entry(target_data_row, col, &new_value, cx) {
+                                new_value = stored;
+                                if let Some(patch) = patch {
+                                    self.active_sheet_mut(cx, |s| s.set_format(patch.row, patch.col, patch.after.clone()));
+                                    format_patches.push(patch);
+                                }
+                            }
+                        }
 
                         row_values.push(new_value.clone());
 
@@ -1423,6 +1434,7 @@ impl Spreadsheet {
         }
 
         let mut changes = Vec::new();
+        let mut date_formats = Vec::new();
         let mut values_grid: Vec<Vec<String>> = Vec::new();
         let mut end_data_row = data_start_row;
         let mut end_col = start_col;
@@ -1511,7 +1523,11 @@ impl Spreadsheet {
                     if target_data_row < NUM_ROWS && col < NUM_COLS {
                         let old_value = self.sheet(cx).get_raw(target_data_row, col);
                         let parsed_value = Self::parse_external_value(cell_text);
-                        let new_value = Self::value_to_canonical_string(&parsed_value);
+                        let mut new_value = Self::value_to_canonical_string(&parsed_value);
+                        if let Some((stored, patch)) = self.typed_date_entry(target_data_row, col, cell_text, cx) {
+                            new_value = stored;
+                            date_formats.extend(patch);
+                        }
 
                         grid_row.push(new_value.clone());
 
@@ -1542,7 +1558,10 @@ impl Spreadsheet {
                 mode: PasteMode::Values,
             }.to_provenance(&self.sheet(cx).name);
 
+            let since = self.history.peek_next_id();
             self.record_batch_with_provenance(cx, self.sheet_index(cx), changes, Some(provenance));
+            let sheet_index = self.sheet_index(cx);
+            self.apply_typed_date_formats(since, sheet_index, std::mem::take(&mut date_formats), cx);
             self.bump_cells_rev();
             self.is_modified = true;
 

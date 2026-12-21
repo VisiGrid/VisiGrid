@@ -123,7 +123,7 @@ impl Spreadsheet {
         if self.block_if_pivot(row, col, row, col, "edit", cx) { return; }
 
         self.text_edit_caret_mode = true;
-        self.edit_original = self.sheet(cx).get_raw(row, col);
+        self.edit_original = self.sheet(cx).get_edit_text(row, col);
         self.edit_value = self.edit_original.clone();
         self.edit_cursor = self.edit_value.len();  // Cursor at end (byte offset)
         self.edit_scroll_x = 0.0;
@@ -299,8 +299,7 @@ impl Spreadsheet {
             Some(false) => { self.cancel_edit(cx); return; }
             Some(true) => {}
             None => {
-                self.record_change(cx, self.sheet_index(cx), row, col, old_value, new_value.clone());
-                self.set_cell_value(row, col, &new_value, cx);
+                self.commit_typed_value(row, col, &new_value, cx);
             }
         }  // Use helper that updates dep graph
         self.mode = Mode::Navigation;
@@ -1030,6 +1029,7 @@ impl Spreadsheet {
 
         // Apply all changes (batched to defer recalc until all cells set)
         let sheet_index = self.sheet_index(cx);
+        let date_formats = self.convert_typed_dates(&mut changes, cx);
         self.workbook.update(cx, |wb, _| wb.begin_batch());
         for change in &changes {
             self.set_cell_value(change.row, change.col, &change.new_value, cx);
@@ -1038,9 +1038,11 @@ impl Spreadsheet {
 
         // Record batch for undo
         let had_changes = !changes.is_empty();
+        let since = self.history.peek_next_id();
         if had_changes {
             self.record_batch(cx, sheet_index, changes);
         }
+        self.apply_typed_date_formats(since, sheet_index, date_formats, cx);
 
         // Exit edit mode
         self.mode = Mode::Navigation;
@@ -1460,8 +1462,7 @@ impl Spreadsheet {
             Some(false) => { self.cancel_edit(cx); return false; }
             Some(true) => {}
             None => {
-                self.record_change(cx, self.sheet_index(cx), row, col, old_value, new_value.clone());
-                self.set_cell_value(row, col, &new_value, cx);
+                self.commit_typed_value(row, col, &new_value, cx);
             }
         }
 

@@ -259,6 +259,8 @@ When a full row is selected (via `Shift+Space`), these commands affect rows. Whe
 | Insert current date | `Ctrl+;` |
 | Insert current time | `Ctrl+Shift+;` |
 
+Typing or pasting a full date stores it as a date, as in Excel: `12/2/2026`, `12/2/26` (month first; years 00–29 are 2000s) or `2026-12-02`. A cell that already has a date format keeps it; otherwise it gets one in the style you typed. Undo removes the date and the format together. The year is required and the date must exist, so `1/2`, `1-2`, `2/31/2026` and part numbers such as `PN-2026-12` stay text. Editing a date shows it as a date, not its serial number. Cells copied within VisiGrid paste as they were.
+
 ---
 
 ## Paste Special
