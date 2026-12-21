@@ -821,6 +821,8 @@ fn calculate_selection_stats(app: &Spreadsheet, cx: &App) -> Vec<Div> {
     let min = values.iter().cloned().fold(f64::INFINITY, f64::min);
     let max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
 
+    let locale = crate::settings::number_locale(cx);
+    let format_number = |n: f64| locale.localize(&format_number(n));
     vec![
         stat_item("Sum", &format_number(sum), text_muted, text_primary),
         stat_item("Average", &format_number(avg), text_muted, text_primary),

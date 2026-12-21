@@ -711,7 +711,8 @@ fn render_cell(
     } else if app.show_formulas() {
         display_sheet.get_raw(display_data_row, col)
     } else {
-        let display = display_sheet.get_formatted_display(display_data_row, col);
+        let locale = crate::settings::number_locale(cx);
+        let display = display_sheet.get_formatted_display_locale(display_data_row, col, locale);
         // Hide zero values if show_zeros is false
         let display = if !app.show_zeros() && display == "0" {
             String::new()
@@ -722,8 +723,14 @@ fn render_cell(
         // Apply role-based number formatting if present
         if let Some(num_format) = role_style.and_then(|rs| rs.number_format) {
             // Try to parse as number for formatting
-            if let Ok(n) = display.parse::<f64>() {
-                crate::role_styles::format_number_for_display(n, num_format)
+            let parsed = match locale {
+                visigrid_engine::number_locale::NumberLocale::Point => display.parse::<f64>().ok(),
+                visigrid_engine::number_locale::NumberLocale::Comma => {
+                    visigrid_engine::number_locale::parse_decimal_comma(&display)
+                }
+            };
+            if let Some(n) = parsed {
+                locale.localize(&crate::role_styles::format_number_for_display(n, num_format))
             } else {
                 display
             }
@@ -2874,7 +2881,7 @@ fn render_merge_div(
         let value = if app.show_formulas() {
             sheet.get_raw(display_row, m.origin_col)
         } else {
-            let display = sheet.get_formatted_display(display_row, m.origin_col);
+            let display = sheet.get_formatted_display_locale(display_row, m.origin_col, crate::settings::number_locale(cx));
             if !app.show_zeros() && display == "0" {
                 String::new()
             } else {
@@ -3303,7 +3310,7 @@ fn render_region_text_spill(
             }
 
             // Get cell display value
-            let display = display_sheet.get_formatted_display(display_data_row, col);
+            let display = display_sheet.get_formatted_display_locale(display_data_row, col, crate::settings::number_locale(cx));
             if display.is_empty() {
                 continue;
             }

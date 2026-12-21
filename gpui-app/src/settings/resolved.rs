@@ -309,6 +309,7 @@ mod tests {
                 enter_behavior: Setting::Inherit,
                 allow_direct_edit: Setting::Inherit,
                 paste_values_by_default: Setting::Inherit,
+                number_locale: Setting::Inherit,
             },
             navigation: crate::settings::user::NavigationSettings {
                 tab_moves_right: Setting::Inherit,

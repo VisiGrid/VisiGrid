@@ -171,6 +171,23 @@ pub enum EnterBehavior {
     Stay,
 }
 
+/// Which decimal separator cells show and typed numbers use.
+///
+/// Modelled on Excel's "Use system separators". Only display and typed input
+/// in the desktop app follow it; files, formulas, the CLI and agent tools
+/// always use the decimal point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NumberLocaleSetting {
+    /// Follow the operating system's locale
+    #[default]
+    System,
+    /// 1,234.56
+    Point,
+    /// 1.234,56
+    Comma,
+}
+
 // ============================================================================
 // Calculation types
 // ============================================================================

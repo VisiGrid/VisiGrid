@@ -4360,7 +4360,7 @@ impl Spreadsheet {
             let (row, col) = self.view_state.active_cell();
             self.edit_original = self.sheet(cx).get_raw(row, col);
             self.clear_edit_marks();
-            self.edit_value = self.edit_original.clone();
+            self.edit_value = self.edit_text_at(row, col, cx);
             self.edit_cursor = self.edit_value.len();
             self.mode = Mode::Edit;
             // Now insert the newline

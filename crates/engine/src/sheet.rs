@@ -8,6 +8,7 @@ use super::cell::{Alignment, Cell, CellRef, ValueRef, CellBorder, CellFormat, Ce
 use super::formula::eval::{self, Array2D, CellLookup, EvalResult, LookupWithContext, Value};
 use super::formula::parser::{bind_expr_same_sheet, Expr as ExprAst};
 use super::validation::ValidationStore;
+use super::number_locale::NumberLocale;
 
 // Thread-local set to track cells currently being evaluated (for cycle detection)
 thread_local! {
@@ -1603,12 +1604,20 @@ impl Sheet {
 
     /// Get display value with number formatting applied
     pub fn get_formatted_display(&self, row: usize, col: usize) -> String {
+        self.get_formatted_display_locale(row, col, NumberLocale::Point)
+    }
+
+    /// [`get_formatted_display`](Self::get_formatted_display) with the
+    /// decimal and thousands separators of `locale`. For what the desktop
+    /// app shows a person; everything that writes or compares values uses
+    /// the invariant form.
+    pub fn get_formatted_display_locale(&self, row: usize, col: usize, locale: NumberLocale) -> String {
         // Check for spilled value first
         if let Some(spill_value) = self.spill_values.get(&(row, col)) {
             // Apply formatting from the cell if it exists
             if let Some(cell) = self.cells.get(row, col) {
                 match spill_value {
-                    Value::Number(n) => return CellValue::format_number(*n, &cell.format().number_format),
+                    Value::Number(n) => return CellValue::format_number_locale(*n, &cell.format().number_format, locale),
                     _ => return spill_value.to_text(),
                 }
             }
@@ -1636,7 +1645,7 @@ impl Sheet {
                 match value {
                     Value::Number(n) => {
                         // Apply number formatting
-                        CellValue::format_number(n, &cell.format().number_format)
+                        CellValue::format_number_locale(n, &cell.format().number_format, locale)
                     }
                     Value::Text(s) => s,
                     Value::Boolean(b) => if b { "TRUE".to_string() } else { "FALSE".to_string() },
@@ -1653,6 +1662,18 @@ impl Sheet {
             .get(row, col)
             .map(|c| c.value().raw_display())
             .unwrap_or_default()
+    }
+
+    /// The text a person edits: [`get_raw`](Self::get_raw), except that a
+    /// stored number is written with `locale`'s decimal separator, so that
+    /// committing it unchanged under the same locale reads back the same
+    /// number. Formulas and text are returned as stored.
+    pub fn get_edit_text(&self, row: usize, col: usize, locale: NumberLocale) -> String {
+        match self.cells.get(row, col).map(|c| c.value()) {
+            Some(ValueRef::Number(n)) => locale.localize(&crate::cell::format_f64_display(n)),
+            Some(value) => value.raw_display(),
+            None => String::new(),
+        }
     }
 
     /// Get the computed Value for a cell (typed, not formatted string).

@@ -2152,3 +2152,78 @@ fn cond_format_incomplete_predicate_and_invalid_style_preserve_typed_text(
     })
     .unwrap();
 }
+
+/// Issue #234: the decimal-separator preference changes what cells show and
+/// how typed numbers are read; the stored value never changes.
+#[gpui::test]
+fn decimal_separator_setting_changes_display_and_typed_numbers(cx: &mut TestAppContext) {
+    use crate::settings::{NumberLocaleSetting, Setting, SettingsStore};
+    use visigrid_engine::cell::{CellValue, NumberFormat};
+    let set = |cx: &mut TestAppContext, value: NumberLocaleSetting| {
+        cx.update(|cx| {
+            cx.global_mut::<SettingsStore>().user_settings_mut().editing.number_locale = Setting::Value(value);
+        });
+    };
+    let view = setup(cx);
+    set(cx, NumberLocaleSetting::Comma);
+    view.update(cx, |app, _, cx| {
+        let number = |app: &Spreadsheet, cx: &gpui::App, row, col| match app.sheet(cx).get_cell(row, col).value {
+            CellValue::Number(n) => Some(n),
+            _ => None,
+        };
+
+        // Typed with a decimal comma: 1,5 is 1.5, 1.234,56 is 1234.56.
+        app.select_cell(0, 0, false, cx);
+        app.start_edit(cx);
+        app.edit_value = "1,5".into();
+        app.confirm_edit(cx);
+        assert_eq!(number(app, cx, 0, 0), Some(1.5));
+        assert_eq!(app.sheet(cx).get_raw(0, 0), "1.5", "stored input stays invariant");
+        app.select_cell(1, 0, false, cx);
+        app.start_edit(cx);
+        app.edit_value = "1.234,56".into();
+        app.confirm_edit(cx);
+        assert_eq!(number(app, cx, 1, 0), Some(1234.56));
+
+        // Editing shows the comma, and committing it unchanged is a no-op.
+        let entries = app.history.display_entries().len();
+        app.select_cell(0, 0, false, cx);
+        app.start_edit(cx);
+        assert_eq!(app.edit_value, "1,5");
+        app.confirm_edit(cx);
+        assert_eq!(number(app, cx, 0, 0), Some(1.5));
+        assert_eq!(app.history.display_entries().len(), entries, "an unchanged commit records nothing");
+
+        // 1.5 is not a number with a decimal comma: it stays text, through undo and redo.
+        app.select_cell(2, 0, false, cx);
+        app.start_edit(cx);
+        app.edit_value = "1.5".into();
+        app.confirm_edit(cx);
+        assert!(matches!(app.sheet(cx).get_cell(2, 0).value, CellValue::Text(ref t) if t == "1.5"));
+        app.undo(cx);
+        assert_eq!(app.sheet(cx).get_raw(2, 0), "");
+        app.redo(cx);
+        assert!(matches!(app.sheet(cx).get_cell(2, 0).value, CellValue::Text(ref t) if t == "1.5"));
+
+        // The grid shows the comma convention for a number format.
+        app.with_active_sheet_mut(cx, |s| s.set_number_format(1, 0, NumberFormat::number(2)));
+        let locale = crate::settings::number_locale(cx);
+        assert_eq!(app.sheet(cx).get_formatted_display_locale(1, 0, locale), "1.234,56");
+        assert_eq!(app.sheet(cx).get_edit_text(1, 0, locale), "1234,56");
+    })
+    .unwrap();
+
+    set(cx, NumberLocaleSetting::Point);
+    view.update(cx, |app, _, cx| {
+        let locale = crate::settings::number_locale(cx);
+        assert_eq!(app.sheet(cx).get_formatted_display_locale(1, 0, locale), "1,234.56");
+        assert_eq!(app.sheet(cx).get_edit_text(1, 0, locale), "1234.56");
+        // With the point, 1,5 keeps its old meaning: not a number.
+        app.select_cell(3, 0, false, cx);
+        app.start_edit(cx);
+        app.edit_value = "1,5".into();
+        app.confirm_edit(cx);
+        assert!(matches!(app.sheet(cx).get_cell(3, 0).value, CellValue::Text(_)));
+    })
+    .unwrap();
+}

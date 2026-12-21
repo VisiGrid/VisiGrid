@@ -4,7 +4,7 @@
 
 use crate::app::Spreadsheet;
 use crate::settings::{
-    open_settings_file, AltAccelerators, EnterBehavior, ModifierStyle, Setting, SettingsStore,
+    open_settings_file, AltAccelerators, EnterBehavior, ModifierStyle, NumberLocaleSetting, Setting, SettingsStore,
 };
 use crate::theme::TokenKey;
 use crate::ui::cell_size_input::CellSizeField;
@@ -49,6 +49,10 @@ pub fn render_preferences_panel(
         Setting::Value(v) => *v,
         Setting::Inherit => false, // Default: Ctrl+V pastes everything
     };
+
+    let number_locale = user_settings.editing.number_locale.resolve(NumberLocaleSetting::System);
+    let system_comma = crate::settings::system_number_locale()
+        == visigrid_engine::number_locale::NumberLocale::Comma;
 
     let keyboard_hints = match &user_settings.navigation.keyboard_hints {
         Setting::Value(v) => *v,
@@ -377,6 +381,52 @@ pub fn render_preferences_panel(
                                         "Values only",
                                         true,
                                         paste_values_by_default,
+                                        accent,
+                                        text_primary,
+                                        text_muted,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    // Decimal separator row (Excel's "Use system
+                    // separators"). Display and typed numbers only:
+                    // files and formulas always use the point.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(row_label("Decimal separator", text_primary))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(number_locale_option(
+                                        app,
+                                        if system_comma { "System (1.234,56)" } else { "System (1,234.56)" },
+                                        NumberLocaleSetting::System,
+                                        number_locale,
+                                        accent,
+                                        text_primary,
+                                        text_muted,
+                                        cx,
+                                    ))
+                                    .child(number_locale_option(
+                                        app,
+                                        "1,234.56",
+                                        NumberLocaleSetting::Point,
+                                        number_locale,
+                                        accent,
+                                        text_primary,
+                                        text_muted,
+                                        cx,
+                                    ))
+                                    .child(number_locale_option(
+                                        app,
+                                        "1.234,56",
+                                        NumberLocaleSetting::Comma,
+                                        number_locale,
                                         accent,
                                         text_primary,
                                         text_muted,
@@ -976,6 +1026,70 @@ fn paste_default_option(
         .child(label)
 }
 
+/// Decimal separator option button.
+///
+/// Changes how cells show numbers and how typed numbers are read. Stored
+/// values, files and formulas are not affected.
+fn number_locale_option(
+    app: &Spreadsheet,
+    label: &'static str,
+    value: NumberLocaleSetting,
+    current: NumberLocaleSetting,
+    accent: Hsla,
+    text_primary: Hsla,
+    text_muted: Hsla,
+    cx: &mut Context<Spreadsheet>,
+) -> impl IntoElement {
+    let is_selected = current == value;
+    let bg = if is_selected {
+        accent.opacity(0.2)
+    } else {
+        gpui::transparent_black()
+    };
+    let text = if is_selected {
+        text_primary
+    } else {
+        text_muted
+    };
+    let id = match value {
+        NumberLocaleSetting::System => "number-locale-system",
+        NumberLocaleSetting::Point => "number-locale-point",
+        NumberLocaleSetting::Comma => "number-locale-comma",
+    };
+
+    div()
+        .id(id)
+        .keyboard(app, id)
+        .px_2()
+        .py(px(6.0))
+        .rounded_sm()
+        .bg(bg)
+        .cursor_pointer()
+        .text_size(px(11.0))
+        .text_color(text)
+        .hover(|s| s.bg(accent.opacity(0.1)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_number_locale_setting(value, cx);
+        }))
+        .child(label)
+}
+
+impl Spreadsheet {
+    /// Change the decimal separator preference. Every visible number is
+    /// re-rendered with the new separators; stored values do not change.
+    pub(crate) fn set_number_locale_setting(&mut self, value: NumberLocaleSetting, cx: &mut Context<Self>) {
+        cx.update_global::<SettingsStore, _>(|store, _| {
+            store.user_settings_mut().editing.number_locale = match value {
+                NumberLocaleSetting::System => Setting::Inherit,
+                other => Setting::Value(other),
+            };
+            store.save();
+        });
+        self.bump_cells_rev();
+        cx.notify();
+    }
+}
+
 /// Modifier style option button (macOS only)
 fn modifier_option(
     app: &Spreadsheet,
@@ -1254,6 +1368,9 @@ const EDITING_IDS: &[&str] = &[
     "enter-stay",
     "paste-default-false",
     "paste-default-true",
+    "number-locale-system",
+    "number-locale-point",
+    "number-locale-comma",
     "pref-keyboard-hints-cb",
     "pref-vim-mode-cb",
 ];
