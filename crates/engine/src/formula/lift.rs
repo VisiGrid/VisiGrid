@@ -13,7 +13,8 @@
 // exception — seeing the error is their job.
 //
 // Arguments are evaluated once here and handed on as literals, so nothing is
-// evaluated twice. Functions that need a reference rather than a value (ROW,
+// evaluated twice. The conditional aggregates (COUNTIF, SUMIFS and the rest)
+// lift over their criteria only: their ranges stay references. Functions that need a reference rather than a value (ROW,
 // COLUMN, OFFSET, INDEX, COUNTBLANK) and those that already take or return
 // arrays are not in the table and are untouched.
 
@@ -68,6 +69,9 @@ pub(super) fn lift(
         "IF" => return lift_if(args, operand, call),
         "IFERROR" | "IFNA" => return lift_iferror(name, args, operand, call),
         _ => {}
+    }
+    if let Some(positions) = criteria_positions(name, args.len()) {
+        return lift_criteria(args, &positions, operand, call);
     }
     if !VALUE_FUNCTIONS.contains(&name) {
         return Lifted::No;
@@ -186,6 +190,50 @@ fn lift_iferror(
             (false, _) if matches!(elems[0], Value::Error(_)) => EvalResult::from_value(&elems[0]),
             (false, _) => call(&elems.iter().map(|v| literal(&EvalResult::from_value(v))).collect::<Vec<_>>()),
         }
+    }))
+}
+
+/// Where the criteria are in a conditional aggregate's arguments. The ranges
+/// stay references; only a criterion is a value.
+fn criteria_positions(name: &str, len: usize) -> Option<Vec<usize>> {
+    match name {
+        "COUNTIF" | "SUMIF" | "AVERAGEIF" => Some(vec![1]),
+        "COUNTIFS" => Some((1..len).step_by(2).collect()),
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" | "COUNTUNIQUEIFS" => Some((2..len).step_by(2).collect()),
+        _ => None,
+    }
+}
+
+/// A conditional aggregate given an array of criteria answers once per
+/// criterion, as Excel and Google Sheets do: COUNTIF(A1:A9, B1:B3) is three
+/// counts. Before this the array reached the criteria parser as one value and
+/// matched nothing, so every count was a silent 0. Ranges are untouched.
+fn lift_criteria(
+    args: &[BoundExpr],
+    positions: &[usize],
+    operand: &dyn Fn(&BoundExpr) -> EvalResult,
+    call: &dyn Fn(&[BoundExpr]) -> EvalResult,
+) -> Lifted {
+    let positions: Vec<usize> = positions.iter().copied().filter(|&p| p < args.len()).collect();
+    let values: Vec<EvalResult> = positions.iter().map(|&p| operand(&args[p])).collect();
+    if !values.iter().any(is_multi_cell) {
+        // One criterion each: evaluate as before, from the original arguments.
+        return Lifted::No;
+    }
+    Lifted::Done(per_element(&values, |elems| {
+        // An error criterion is that element's answer, never a criterion
+        // that quietly matches nothing.
+        if let Some(e) = elems.iter().find_map(|v| match v {
+            Value::Error(e) => Some(e.clone()),
+            _ => None,
+        }) {
+            return EvalResult::Error(e);
+        }
+        let mut a = args.to_vec();
+        for (&p, v) in positions.iter().zip(elems) {
+            a[p] = literal(&EvalResult::from_value(v));
+        }
+        call(&a)
     }))
 }
 
