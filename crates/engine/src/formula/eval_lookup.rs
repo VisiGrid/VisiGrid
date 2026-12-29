@@ -776,7 +776,19 @@ pub(crate) fn try_evaluate<L: CellLookup>(
             }
             match &args[0] {
                 Expr::CellRef { row, .. } => EvalResult::Number((*row + 1) as f64),
-                Expr::Range { start_row, .. } => EvalResult::Number((*start_row + 1) as f64),
+                // A taller range is its row numbers, one per row, as in Excel
+                // and Google Sheets: ROW(A2:A4) is {2;3;4}.
+                Expr::Range { start_row, end_row, .. } => {
+                    let (r0, r1) = (*start_row.min(end_row), *start_row.max(end_row));
+                    if r0 == r1 {
+                        EvalResult::Number((r0 + 1) as f64)
+                    } else if let Err(error) = super::eval_budget::array(r1 - r0 + 1, 1) {
+                        EvalResult::Error(error)
+                    } else {
+                        let rows = (r0..=r1).map(|r| vec![Value::Number((r + 1) as f64)]).collect();
+                        EvalResult::Array(Array2D::from_vec(rows))
+                    }
+                }
                 _ => EvalResult::Error("#VALUE!".to_string()),
             }
         }
@@ -794,7 +806,18 @@ pub(crate) fn try_evaluate<L: CellLookup>(
             }
             match &args[0] {
                 Expr::CellRef { col, .. } => EvalResult::Number((*col + 1) as f64),
-                Expr::Range { start_col, .. } => EvalResult::Number((*start_col + 1) as f64),
+                // A wider range is its column numbers: COLUMN(B1:D1) is {2,3,4}.
+                Expr::Range { start_col, end_col, .. } => {
+                    let (c0, c1) = (*start_col.min(end_col), *start_col.max(end_col));
+                    if c0 == c1 {
+                        EvalResult::Number((c0 + 1) as f64)
+                    } else if let Err(error) = super::eval_budget::array(1, c1 - c0 + 1) {
+                        EvalResult::Error(error)
+                    } else {
+                        let cols = (c0..=c1).map(|c| Value::Number((c + 1) as f64)).collect();
+                        EvalResult::Array(Array2D::from_vec(vec![cols]))
+                    }
+                }
                 _ => EvalResult::Error("#VALUE!".to_string()),
             }
         }
